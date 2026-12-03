@@ -941,6 +941,10 @@ typedef struct {
                                      * (leg_ix, leg_iy) npc instead of reserving
                                      * a margin or a row */
     double leg_ix, leg_iy;
+    int legend_title_pos;           /* legend.title.position= / guide_legend(
+                                     * title.position=): 't' top, 'l' left of
+                                     * the keys; 0 = top, or left under
+                                     * legend.position="bottom" (ggplot2) */
     int legend_reverse;             /* guide_legend(reverse=TRUE): flip the key
                                      * order without flipping the factor */
     int legend_ncol, legend_nrow;   /* guides(colour=guide_legend(ncol=/nrow=)):

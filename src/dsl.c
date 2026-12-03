@@ -132,6 +132,24 @@ static int is_quote(P *p) { skip_ws(p); return *p->s == '"' || *p->s == '\''; }
  * both read, as scales=free / scales="free" already did. */
 static char *word(P *p) { return is_quote(p) ? string_lit(p) : ident(p); }
 
+/* legend.title.position= / guide_legend(title.position=): "top" or
+ * "left"; ggplot2's "right" and "bottom" are refused by name */
+static int parse_title_pos(P *p, PlotSpec *spec, const char *what) {
+    char *v = word(p);
+    if (!v) return fail(p, "%s expects \"top\" or \"left\"", what);
+    if (!strcmp(v, "top")) spec->legend_title_pos = 't';
+    else if (!strcmp(v, "left")) spec->legend_title_pos = 'l';
+    else {
+        char msg[CP_ERRLEN];
+        snprintf(msg, sizeof msg, "%s \"%s\" is not implemented: \"top\" and "
+                 "\"left\" are", what, v);
+        free(v);
+        return fail(p, "%s", msg);
+    }
+    free(v);
+    return 0;
+}
+
 /* raw value token: filename or bare word (until , ) or whitespace) */
 static char *raw_token(P *p);
 static int parse_lim_pair(P *p, const char *fn, double *lo, double *hi);
@@ -3910,7 +3928,9 @@ static int parse_term(P *p, PlotSpec *spec) {
             }
             if (expect(p, '=')) return fail(p, "bad theme() argument", "");
             skip_ws(p);
-            if (!strcmp(key, "legend.position")) {
+            if (!strcmp(key, "legend.title.position")) {
+                if (parse_title_pos(p, spec, "legend.title.position")) return -1;
+            } else if (!strcmp(key, "legend.position")) {
                 char *v = word(p);
                 if (!v) return fail(p, "theme(legend.position=) expects \"inside\" or \"none\"", "");
                 if (!strcmp(v, "none")) {          /* the commonest ggplot2 legend line */
@@ -4413,7 +4433,11 @@ static int parse_term(P *p, PlotSpec *spec) {
                     char *gk = ident(p);
                     if (!gk || expect(p, '=')) return fail(p, "bad guide_legend() argument", "");
                     skip_ws(p);
-                    if (!strcmp(gk, "reverse")) {
+                    if (!strcmp(gk, "title.position")) {
+                        if (parse_title_pos(p, spec, "guide_legend(title.position)")) {
+                            free(gk); return -1;
+                        }
+                    } else if (!strcmp(gk, "reverse")) {
                         if (parse_bool(p, &spec->legend_reverse))
                             return fail(p, "reverse= expects TRUE or FALSE", "");
                     } else if (!strcmp(gk, "ncol") || !strcmp(gk, "nrow")) {
@@ -4425,7 +4449,7 @@ static int parse_term(P *p, PlotSpec *spec) {
                         if (gk[1] == 'c') spec->legend_ncol = (int)n2;
                         else spec->legend_nrow = (int)n2;
                     } else return fail(p, "guide_legend option `%s` not implemented "
-                                     "(ncol=, nrow=, reverse=)", gk);
+                                     "(ncol=, nrow=, reverse=, title.position=)", gk);
                     skip_ws(p);
                     if (*p->s == ',') { p->s++; skip_ws(p); }
                 }
@@ -4445,7 +4469,7 @@ static int parse_term(P *p, PlotSpec *spec) {
                 else spec->no_legend_shape = 1;
             } else {
                 free(v); free(key);
-                return fail(p, "guides() supports \"none\" or guide_legend(ncol=/nrow=/reverse=)", "");
+                return fail(p, "guides() supports \"none\" or guide_legend(ncol=/nrow=/reverse=/title.position=)", "");
             }
             free(key);
             skip_ws(p);

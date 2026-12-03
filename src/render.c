@@ -56,6 +56,29 @@ static double font_h(cairo_t *cr, double size) {
     return fe.ascent + fe.descent;
 }
 
+/* a "\n" in a legend title (labs(colour="MethScope-\npredicted")) stacks
+ * the lines, as ggplot2 does: as wide as the widest line, one line's height
+ * plus lineheight 0.9 x size for each further line -- the step G_TEXT draws */
+static double title_w_ml(cairo_t *cr, double size, const char *s) {
+    double w = 0;
+    if (!s) return 0;
+    for (const char *a = s; ; ) {
+        const char *b = strchr(a, '\n');
+        char *ln = strndup(a, b ? (size_t)(b - a) : strlen(a));
+        w = fmax(w, text_w(cr, size, ln));
+        free(ln);
+        if (!b) break;
+        a = b + 1;
+    }
+    return w;
+}
+
+static double title_h_ml(cairo_t *cr, double size, const char *s) {
+    int n = 0;
+    for (const char *q = s; q && (q = strchr(q, '\n')); q++) n++;
+    return font_h(cr, size) + n * 0.9 * size;
+}
+
 /* estimated multi-column legend width, for the automatic fold */
 static double leg_est_w(cairo_t *cr, char **lv, int k, int nc) {
     int rows = (k + nc - 1) / nc;
@@ -106,7 +129,7 @@ static GTable *build_legend(cairo_t *cr, const Theme *th, const char *title, con
         }
         total += KEY_W + TXT_GAP + lw[c] + (c < ncol - 1 ? HALF_LINE : 0);
     }
-    double title_w = text_w(cr, SZ_LEGEND_TITLE, title);
+    double title_w = title_w_ml(cr, SZ_LEGEND_TITLE, title);
     if (title_w > total) lw[ncol - 1] += title_w - total;
 
     t->ncol = 4 * ncol - 1;
@@ -119,7 +142,7 @@ static GTable *build_legend(cairo_t *cr, const Theme *th, const char *title, con
     free(lw);
     int has_title = title && *title;
     t->nrow = 2 + 2 * rows - 1;
-    t->rowh[0] = upt(has_title ? font_h(cr, SZ_LEGEND_TITLE) : 0);
+    t->rowh[0] = upt(has_title ? title_h_ml(cr, SZ_LEGEND_TITLE, title) : 0);
     t->rowh[1] = upt(has_title ? HALF_LINE : 0);
     /* a key row is at least its label's height, as ggplot2's legend rows
      * are: legend.key.size=unit(9, "pt") under 12 pt labels used to pack
@@ -222,13 +245,13 @@ static GTable *build_colorbar_legend(cairo_t *cr, const Theme *th, const char *t
         if (w > labw) labw = w;
     }
     double barcol = BARW + TICK_LEN + TXT_GAP + labw;
-    double titlew = title ? text_w(cr, SZ_LEGEND_TITLE, title) : 0;
+    double titlew = title ? title_w_ml(cr, SZ_LEGEND_TITLE, title) : 0;
     double w = fmax(barcol, titlew);
 
     GTable *t = cp_xcalloc(1, sizeof(GTable));
     t->ncol = 1; t->colw[0] = upt(w);
     t->nrow = 3;
-    t->rowh[0] = upt(title ? font_h(cr, SZ_LEGEND_TITLE) : 0);
+    t->rowh[0] = upt(title ? title_h_ml(cr, SZ_LEGEND_TITLE, title) : 0);
     t->rowh[1] = upt(title ? HALF_LINE : 0);
     t->rowh[2] = upt(BARH);
 
@@ -280,13 +303,13 @@ static GTable *build_colorbar_horiz(cairo_t *cr, const Theme *th, const char *ti
         double hw = text_w(cr, CBAR_LAB_SZ, s) / 2;
         if (hw > over) over = hw;
     }
-    double titlew = title ? text_w(cr, SZ_LEGEND_TITLE, title) : 0;
+    double titlew = title ? title_w_ml(cr, SZ_LEGEND_TITLE, title) : 0;
     double w = fmax(BARL + 2 * over, titlew);
     double x0 = (w - BARL) / 2;               /* bar start, pt */
     GTable *t = cp_xcalloc(1, sizeof(GTable));
     t->ncol = 1; t->colw[0] = upt(w);
     t->nrow = 4;
-    t->rowh[0] = upt(title ? font_h(cr, SZ_LEGEND_TITLE) : 0);
+    t->rowh[0] = upt(title ? title_h_ml(cr, SZ_LEGEND_TITLE, title) : 0);
     t->rowh[1] = upt(title ? HALF_LINE / 2 : 0);
     t->rowh[2] = upt(BART);
     t->rowh[3] = upt(TICK_LEN + TXT_GAP + font_h(cr, CBAR_LAB_SZ));
@@ -349,7 +372,7 @@ static GTable *build_size_legend(cairo_t *cr, const Theme *th, const char *title
         double w = text_w(cr, SZ_LEGEND_TEXT, labs[i]);
         if (w > label_w) label_w = w;
     }
-    double title_w = title ? text_w(cr, SZ_LEGEND_TITLE, title) : 0;
+    double title_w = title ? title_w_ml(cr, SZ_LEGEND_TITLE, title) : 0;
     if (title_w > KEY_W + TXT_GAP + label_w)
         label_w = title_w - KEY_W - TXT_GAP;
 
@@ -358,7 +381,7 @@ static GTable *build_size_legend(cairo_t *cr, const Theme *th, const char *title
     t->colw[1] = upt(TXT_GAP);
     t->colw[2] = upt(label_w);
     t->nrow = 2 + 2 * nb - 1;
-    t->rowh[0] = upt(title ? font_h(cr, SZ_LEGEND_TITLE) : 0);
+    t->rowh[0] = upt(title ? title_h_ml(cr, SZ_LEGEND_TITLE, title) : 0);
     t->rowh[1] = upt(title ? HALF_LINE : 0);
     for (int i = 0; i < nb; i++) {
         t->rowh[2 + 2 * i] = upt(KEY_H);
@@ -437,8 +460,9 @@ static GTable *stack_guides(GTable **gs, int n) {
 }
 
 /* legend.position="bottom": a guide's title moves to the LEFT of its keys,
- * vertically centred, as ggplot2 lays out a horizontal legend. Every guide
- * builder puts the title in row 0 over a gap row 1; those collapse. */
+ * vertically centred, as ggplot2 lays out a horizontal legend (and
+ * legend.title.position="left" does it for a right-hand legend). Every
+ * guide builder puts the title in row 0 over a gap row 1; those collapse. */
 static GTable *guide_title_left(cairo_t *cr, GTable *t) {
     Grob *tg = NULL;
     for (int i = 0; i < t->ngrobs && !tg; i++)
@@ -451,11 +475,11 @@ static GTable *guide_title_left(cairo_t *cr, GTable *t) {
     t->rowh[0] = upt(0); t->rowh[1] = upt(0);
     GTable *w = cp_xcalloc(1, sizeof(GTable));
     w->ncol = 3;
-    w->colw[0] = upt(text_w(cr, sz, title));
+    w->colw[0] = upt(title_w_ml(cr, sz, title));
     w->colw[1] = upt(HALF_LINE);
     w->colw[2] = upt(gt_fixed_w(t));
     w->nrow = 1;
-    w->rowh[0] = upt(fmax(gt_fixed_h(t), font_h(cr, sz)));
+    w->rowh[0] = upt(fmax(gt_fixed_h(t), title_h_ml(cr, sz, title)));
     Grob *g = gt_add(w, G_TEXT, 0, 0, 0, 0);
     g->str = title; g->size = sz; g->col = col; g->bold = bold;
     g->tx = 0; g->ty = 0.5; g->hj = 0; g->va = V_INKCENTER;
@@ -4334,10 +4358,14 @@ int render_plot(const PlotSpec *spec, const DataFrame *df, const char *out,
             guides[nguide++] = lg;
         }
     GTable *bleg = NULL;             /* legend.position="bottom" */
-    if (nguide && spec->legend_bottom) {
+    /* the title goes left of the keys under a bottom legend, ggplot2's
+     * default for a horizontal guide; legend.title.position= overrides it */
+    int tleft = spec->legend_title_pos ? spec->legend_title_pos == 'l'
+                                       : spec->legend_bottom;
+    if (nguide && tleft)
         for (int i = 0; i < nguide; i++) guides[i] = guide_title_left(cr, guides[i]);
-        bleg = stack_guides_h(guides, nguide);
-    } else if (nguide) leg = stack_guides(guides, nguide);
+    if (nguide && spec->legend_bottom) bleg = stack_guides_h(guides, nguide);
+    else if (nguide) leg = stack_guides(guides, nguide);
     /* the bottom row: legend.box.spacing (2 half-lines) above the guides */
     double bleg_h = bleg ? gt_fixed_h(bleg) + 2 * HALF_LINE : 0;
     GTable *inside_leg = NULL;

@@ -934,6 +934,37 @@ static void render_range(GTable *t, cairo_t *cr, int from, int to, int in_run) {
             cairo_font_extents(cr, &fe);
             set_col(cr, g->col);
             double sx, sy;                 /* baseline start, current frame */
+            if (g->rot == 0 && !g->rot90 && !g->text_box && strchr(g->str, '\n')) {
+                /* a "\n" string stacks its lines, each placed by hjust and
+                 * stepped by ggplot2's lineheight 0.9 x size; the block, not
+                 * the first line, takes the vertical anchor */
+                int nl = 1;
+                for (const char *q = g->str; (q = strchr(q, '\n')); q++) nl++;
+                double step = 0.9 * g->size;
+                double blk = fe.ascent + fe.descent + (nl - 1) * step, by;
+                switch (g->va) {
+                case V_TOP:    by = DY(g->ty) + fe.ascent; break;
+                case V_BOTTOM: by = DY(g->ty) - fe.descent - (nl - 1) * step; break;
+                default:       by = DY(g->ty) - blk / 2 + fe.ascent; break;
+                }
+                for (const char *a = g->str; ; by += step) {
+                    const char *b = strchr(a, '\n');
+                    char *ln = strndup(a, b ? (size_t)(b - a) : strlen(a));
+                    cairo_text_extents_t le;
+                    cairo_text_extents(cr, ln, &le);
+                    double bx = DX(g->tx) - g->hj * le.x_advance;
+                    cairo_move_to(cr, bx, by);
+                    if (!svg_show(cr, bx, by, g->size, ln)) cairo_show_text(cr, ln);
+                    free(ln);
+                    if (!b) break;
+                    a = b + 1;
+                }
+                if (g->bold)
+                    cairo_select_font_face(cr, cp_font_family, CAIRO_FONT_SLANT_NORMAL,
+                                           CAIRO_FONT_WEIGHT_NORMAL);
+                g_txt_bold = 0;
+                break;
+            }
             if (g->rot != 0) {
                 /* Arbitrary rotation about the anchor: a circular tree's tip
                  * labels radiate, so each sits at its own angle. */

@@ -617,7 +617,12 @@ right) — no legend row at all, the manuscript ladder-panel look. The same
 theme() pair places a single unfaceted legend inside its panel;
 `theme(legend.position="bottom")` puts every guide in one row under the x
 title, each title left of its keys and a colourbar horizontal, as ggplot2
-lays it out (`"right"` is the default); every other
+lays it out (`"right"` is the default).
+`theme(legend.title.position="top")` (or
+`guide_legend(title.position="top")`) keeps a bottom legend's title above
+its keys, and `"left"` puts a right legend's title beside them; `"right"`
+and `"bottom"` error. A `"\n"` in a legend title
+(`labs(colour="MethScope-\npredicted")`) sets two stacked lines. Every other
 theme() key still errors (presets only) except the legend key cell:
 `theme(legend.key.size=unit(10, "pt"))` (or `legend.key.height=`/
 `legend.key.width=`; units pt, mm, cm, in, lines) and
