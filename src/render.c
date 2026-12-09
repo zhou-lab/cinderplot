@@ -1305,6 +1305,7 @@ typedef struct {
     int *lev;                /* discrete colour: the level in cf, else NULL */
     int *pan;                /* facet panel, or NULL = drawn in every panel */
     const Column *lab;       /* geom_text/geom_label: the label column there */
+    const Column *lo, *hi;   /* geom_linerange/errorbar: ymin/ymax there */
     int *flev;               /* filled points: the level in the fill= factor */
 } LayerFrame;
 
@@ -1318,6 +1319,22 @@ static int layer_frame_build(LayerFrame *lf, DataFrame *d2, const Layer *L,
     const char *ycol = L->ycol ? L->ycol : spec->y.col;
     lf->xc = spec->x.col ? df_col(d2, spec->x.col) : NULL;
     lf->yc = ycol ? df_col(d2, ycol) : NULL;
+    int is_rng = L->type == GEOM_LINERANGE || L->type == GEOM_ERRORBAR;
+    if (is_rng) {
+        /* a summary table of ranges: ymin/ymax there, y optional (ggplot2's
+         * linerange needs no y); without one the bar's low end stands in */
+        const char *lon = L->eb_lo ? L->eb_lo : spec->ymin.col;
+        const char *hin = L->eb_hi ? L->eb_hi : spec->yend.col;
+        lf->lo = lon ? df_col(d2, lon) : NULL;
+        lf->hi = hin ? df_col(d2, hin) : NULL;
+        if (!lf->lo || !lf->hi || lf->lo->type != COL_NUM || lf->hi->type != COL_NUM) {
+            snprintf(err, CP_ERRLEN, "%s(data=%s): the file needs numeric aes(ymin=, "
+                     "ymax=) columns `%s` and `%s`", gname, L->data,
+                     lon ? lon : "ymin", hin ? hin : "ymax");
+            return -1;
+        }
+        if (!lf->yc) lf->yc = lf->lo;
+    }
     if (!lf->xc || !lf->yc) {
         snprintf(err, CP_ERRLEN, "%s(data=%s): the file needs the aes columns "
                  "`%s` and `%s`", gname, L->data, spec->x.col ? spec->x.col : "x",
@@ -1729,16 +1746,19 @@ int render_plot(const PlotSpec *spec, const DataFrame *df, const char *out,
     const Column *yminc = NULL;
     if (spec->ymin.col) {
         yminc = df_col(df, spec->ymin.col);
-        if (!yminc) { col_missing(err, df, spec->ymin.col); return -1; }
-        if (yminc->type != COL_NUM) {
+        if (!yminc && main_ends) { col_missing(err, df, spec->ymin.col); return -1; }
+        if (yminc && yminc->type != COL_NUM) {
             snprintf(err, CP_ERRLEN, "ymin column `%s` must be numeric", spec->ymin.col);
             return -1;
         }
     }
-    int hasrange = 0;
+    int hasrange = 0, mainrange = 0;    /* mainrange: drawn from the main data */
     for (int i = 0; i < spec->nlayers; i++)
         if ((spec->layers[i].type == GEOM_ERRORBAR && !spec->layers[i].eb_lo)
-            || spec->layers[i].type == GEOM_LINERANGE) hasrange = 1;
+            || spec->layers[i].type == GEOM_LINERANGE) {
+            hasrange = 1;
+            if (!spec->layers[i].data) mainrange = 1;
+        }
     /* a range layer's own aes(xmin=, xmax=) / aes(ymin=, ymax=) columns */
     const Column *eb_lo_c[MAX_LAYERS] = {0}, *eb_hi_c[MAX_LAYERS] = {0};
     g_nextra_x = g_nextra_y = 0;
@@ -1746,7 +1766,7 @@ int render_plot(const PlotSpec *spec, const DataFrame *df, const char *out,
     g_cbar_w = spec->cbar_w; g_cbar_h = spec->cbar_h; g_cbar_lab_sz = spec->cbar_lab_sz;
     for (int i = 0; i < spec->nlayers; i++) {
         const Layer *L = &spec->layers[i];
-        if (L->type != GEOM_ERRORBAR || !L->eb_lo) continue;
+        if (L->type != GEOM_ERRORBAR || !L->eb_lo || L->data) continue;
         const char *nm[2] = { L->eb_lo, L->eb_hi };
         const Column **dst[2] = { &eb_lo_c[i], &eb_hi_c[i] };
         for (int e = 0; e < 2; e++) {
@@ -1798,7 +1818,8 @@ int render_plot(const PlotSpec *spec, const DataFrame *df, const char *out,
         snprintf(err, CP_ERRLEN, "geom_ribbon() needs aes(ymin=, ymax=)");
         return -1;
     }
-    if (hasrange && (!yminc || !spec->yend.col)) {
+    if ((mainrange && (!yminc || !spec->yend.col))
+        || (hasrange && (!spec->ymin.col || !spec->yend.col))) {
         snprintf(err, CP_ERRLEN, "geom_errorbar()/geom_linerange() need "
                  "aes(ymin=, ymax=)");
         return -1;
@@ -2477,10 +2498,18 @@ int render_plot(const PlotSpec *spec, const DataFrame *df, const char *out,
         const Layer *L = &spec->layers[li];
         if (!L->data) continue;
         int is_txt = L->type == GEOM_TEXT || L->type == GEOM_LABEL;
+        int is_rng = L->type == GEOM_LINERANGE || L->type == GEOM_ERRORBAR;
         if (L->type != GEOM_POINT && L->type != GEOM_JITTER && L->type != GEOM_LINE
-            && !is_txt)
+            && !is_txt && !is_rng)
             continue;
-        const char *gname = L->type == GEOM_LINE ? "geom_line"
+        if (is_rng && L->eb_horiz) {
+            snprintf(err, CP_ERRLEN, "geom_errorbarh(data=) is not implemented; "
+                     "use geom_errorbar(data=) with coord_flip()");
+            return -1;
+        }
+        const char *gname = L->type == GEOM_LINERANGE ? "geom_linerange"
+                          : L->type == GEOM_ERRORBAR ? "geom_errorbar"
+                          : L->type == GEOM_LINE ? "geom_line"
                           : L->type == GEOM_TEXT ? "geom_text"
                           : L->type == GEOM_LABEL ? "geom_label" : "geom_point";
         if (genome_x) {
@@ -2488,7 +2517,7 @@ int render_plot(const PlotSpec *spec, const DataFrame *df, const char *out,
                      "genomic x axis", gname);
             return -1;
         }
-        if (!is_txt && (szc || shf)) {
+        if (!is_txt && !is_rng && (szc || shf)) {
             snprintf(err, CP_ERRLEN, "a mapped size=/shape= and a layer data= "
                      "cannot be combined; the second file has no place on "
                      "those scales");
@@ -2583,6 +2612,15 @@ int render_plot(const PlotSpec *spec, const DataFrame *df, const char *out,
             if (u < lymin) lymin = u;
             if (u > lymax) lymax = u;
             FOLD_Y(q, u);
+            for (int e = 0; F->lo && e < 2; e++) {   /* a range's two ends */
+                double v = e ? F->hi->num[r2] : F->lo->num[r2];
+                if (isnan(v)) continue;
+                double ue = TY(v);
+                if (!isfinite(ue)) continue;
+                if (ue < lymin) lymin = ue;
+                if (ue > lymax) lymax = ue;
+                FOLD_Y(q, ue);
+            }
             if (F->xlev) continue;              /* a slot, not a range */
             if (isnan(F->xc->num[r2])) continue;
             double t = cp_logt(spec->log_x, F->xc->num[r2]);
@@ -5860,6 +5898,34 @@ int render_plot(const PlotSpec *spec, const DataFrame *df, const char *out,
                 const Column *hi_c = EL->eb_lo ? eb_hi_c[li] : yec;
                 double wda = EL->eb_width > 0 ? EL->eb_width : horiz ? rowres : colw;
                 int mapped = spec->colour.col && !spec->colour.is_fill;
+                if (has_fr[li]) {           /* its own summary file */
+                    const LayerFrame *F = &layer_fr[li];
+                    for (int r = 0; r < F->n; r++) {
+                        if (F->pan && F->pan[r] != p) continue;
+                        if (!F->xlev && isnan(F->xc->num[r])) continue;
+                        if (isnan(F->lo->num[r]) || isnan(F->hi->num[r])) continue;
+                        Col ec = EL->has_color ? EL->color
+                               : mapped && F->lev ? pal[F->lev[r]] : C_BLACK;
+                        double elw = LAYER_LW(EL, 0.5);
+                        double tx = F->xlev
+                                  ? (double)((xmap ? xmap[F->xlev[r]] : F->xlev[r]) + 1)
+                                  : cp_logt(spec->log_x, F->xc->num[r]);
+                        double ylo = NPCY(TY(F->lo->num[r]));
+                        double yhi = NPCY(TY(F->hi->num[r]));
+                        g = gt_add(T, G_LINE, R, C, R, C);
+                        g->col = ec; g->lw = elw; g->clip = 1;
+                        g->x0 = g->x1 = NPCX(tx);
+                        g->y0 = ylo; g->y1 = yhi;
+                        for (int e2 = 0; gt == GEOM_ERRORBAR && e2 < 2; e2++) {
+                            g = gt_add(T, G_LINE, R, C, R, C);
+                            g->col = ec; g->lw = elw; g->clip = 1;
+                            g->x0 = NPCX(tx - wda / 2);
+                            g->x1 = NPCX(tx + wda / 2);
+                            g->y0 = g->y1 = e2 ? yhi : ylo;
+                        }
+                    }
+                    continue;
+                }
                 for (int r = 0; r < df->nrow; r++) {
                     if (!use[r] || (ff && ff->idx[r] != p)) continue;
                     if (isnan(lo_c->num[r]) || isnan(hi_c->num[r])) continue;

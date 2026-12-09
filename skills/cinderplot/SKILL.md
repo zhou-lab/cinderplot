@@ -231,6 +231,11 @@ and ignored (the output path is a command-line argument here).
   level with ridge or tile rows. Under a `fill=` mapping a text layer needs
   no fill column and adds no glyph to the fill key (ggplot2 draws text
   black).
+- `geom_linerange(data="iqr.tsv")` / `geom_errorbar(data=)` draw one range
+  per row of a summary file -- the median + IQR bar over jittered points --
+  reading the top-level `aes(ymin=, ymax=)` names there (the main data need
+  not carry them), on the main data's discrete x slots and facet panels,
+  and the ends train the y axis. A y column in the file is optional.
 - `geom_density_ridges([scale=1.8][, bw=, adjust=])` is ggridges'
   ridgeline plot: `aes(x, y=group, fill=Type)` with a DISCRETE y, one
   density per y level (and fill group), stacked on the y rows and

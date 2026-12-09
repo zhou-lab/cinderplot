@@ -2292,7 +2292,8 @@ static int parse_term(P *p, PlotSpec *spec) {
                     if (!(pt && is_f && l->has_color && !l->color_is_fill)) {
                         l->color = cv; l->has_color = 1; l->color_is_fill = is_f;
                     }
-                } else if ((se || gt == GEOM_TILE || gt == GEOM_HLINE || gt == GEOM_VLINE)
+                } else if ((se || gt == GEOM_TILE || gt == GEOM_HLINE || gt == GEOM_VLINE
+                            || gt == GEOM_LINERANGE || gt == GEOM_ERRORBAR)
                            && !strcmp(key, "data")) {
                     l->data = string_lit(p);
                     if (!l->data) return fail(p, "data= expects a quoted path", "");
