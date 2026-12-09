@@ -117,6 +117,18 @@ void cp_set_needed_cols(char *const *names, int n) {
     g_nneeded = n;
 }
 
+/* Columns whose cells are also kept as written, numbers included: the
+ * aes(label=) column, so "0.10" draws as 0.10 rather than fmt_num's 0.1.
+ * ggplot2 prints a character column verbatim, and a label column is text in
+ * intent. Unlike the needed filter this persists for every read (per-layer
+ * data= files map the same label column). */
+static char *const *g_text = NULL;
+static int g_ntext = 0;
+void cp_set_text_cols(char *const *names, int n) {
+    g_text = names;
+    g_ntext = n;
+}
+
 /* -1 when s is UTF-8 cairo will draw, else the first offending byte. Cairo
  * silently stops drawing after one invalid string, so a Latin-1 file has to be
  * refused up front with the cell named, not rendered blank. */
@@ -266,7 +278,13 @@ DataFrame *df_read_csv(const char *path, char *err) {
         }
         if (numeric) {
             col->type = COL_NUM;
-            free(cells[c].v);           /* the slices are no longer referenced */
+            int text = 0;
+            for (int i = 0; i < g_ntext; i++)
+                if (g_text[i] && !strcmp(col->name, g_text[i])) { text = 1; break; }
+            if (text) {                 /* keep the cells as written too */
+                col->str = cells[c].v;
+                any_str = 1;
+            } else free(cells[c].v);    /* the slices are no longer referenced */
         } else {
             /* A column that is numbers but for a stray `N/A` or `1_000` types
              * as text, and the failure then surfaces far away ("a discrete y
@@ -390,6 +408,28 @@ Factor *factor_make(const DataFrame *df, const Column *c) {
  * name every level that occurs in the data and nothing else — R would turn an
  * unlisted value into NA, which here would silently delete rows from a plot,
  * so an incomplete or misspelled list is an error naming the offender. */
+int factor_limits(Factor *f, int nrow, char *const *want, int nwant) {
+    int *pos = cp_xmalloc((f->nlev ? f->nlev : 1) * sizeof(int));
+    for (int i = 0; i < f->nlev; i++) {
+        pos[i] = -1;
+        for (int j = 0; j < nwant; j++)
+            if (!strcmp(f->levels[i], want[j])) { pos[i] = j; break; }
+    }
+    char **nl = cp_xmalloc((nwant ? nwant : 1) * sizeof(char *));
+    for (int j = 0; j < nwant; j++) nl[j] = want[j];
+    int ndrop = 0;
+    for (int r = 0; r < nrow; r++) {
+        if (f->idx[r] < 0) continue;
+        f->idx[r] = pos[f->idx[r]];
+        if (f->idx[r] < 0) ndrop++;
+    }
+    free(f->levels);
+    f->levels = nl;
+    f->nlev = nwant;
+    free(pos);
+    return ndrop;
+}
+
 int factor_relevel(Factor *f, int nrow, char *const *want, int nwant,
                    const char *what, char *err) {
     int *pos = cp_xmalloc(f->nlev * sizeof(int));   /* old level -> new slot */

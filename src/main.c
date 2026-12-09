@@ -571,6 +571,7 @@ int main(int argc, char **argv) {
             needed[nneeded++] = spec.layers[i].icept_col;
     }
     if (nneeded) cp_set_needed_cols(needed, nneeded);
+    if (spec.label.col) cp_set_text_cols(&spec.label.col, 1);
 
     DataFrame *df = df_read_csv(spec.data_path, err);
     if (!df) { fprintf(stderr, "cinderplot: %s\n", err); return 1; }

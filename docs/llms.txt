@@ -432,14 +432,20 @@ cinderplot 'dart.csv + aes(x=factor(sp), y=factor(ring), fill=v, group=grp)
   reference-line-label placement); vjust takes 0/0.5/1. `angle=` rotates the
   text (degrees CCW), with hjust applied in the rotated frame — the standing
   per-bar label; vjust with angle errors. `geom_text(angle=, hjust=)` takes
-  the same, and `geom_text()`/`geom_label()` take `vjust=` in ggplot2's units
+  the same; the `aes(label=)` column prints as written in the file, so a
+  pre-formatted `0.10` stays `0.10` even though the column reads as numbers;
+  `geom_text()`/`geom_label()` take `vjust=` in ggplot2's units
   (any value: 0 rests the text on y, 1 hangs it below, `vjust=-0.6` lifts a
   value label clear of the dot at y, whatever the y range) beside `nudge_y=`
   in data units; `geom_label()` and the repel geoms refuse rotation (the box does
   not rotate; repel measures unrotated extents). Tilted axis TICK labels are
   a different verb: `scale_x_discrete(angle=45)`, and crowded discrete labels
   already auto-rotate; `scale_x_discrete(breaks=c(...), labels=c(...))`
-  labels only the named levels and renames them, and
+  labels only the named levels and renames them,
+  `scale_x_discrete(limits=c(...))` / `scale_y_discrete(limits=c(...))` set a
+  text axis's order (it otherwise sorts alphabetically, as ggplot2 does), drop
+  rows at unlisted values (reported on stderr) and keep an empty slot for a
+  listed value with no rows, and
   `theme(axis.text=element_text(colour="black"))` recolours the axis text
   (`element_blank()` drops it; `axis.text.x=` / `axis.text.y=element_blank()`
   drop one axis's labels -- the bottom / left axis as drawn, also under

@@ -1578,6 +1578,18 @@ int render_plot(const PlotSpec *spec, const DataFrame *df, const char *out,
         xby = bc->num;
         factor_reorder(xf, df->nrow, xby, spec->x.reorder_fun, spec->x.reorder_desc);
     }
+    int lim_drop = 0;                      /* rows dropped by discrete limits= */
+    if (spec->n_x_limits) {                /* scale_x_discrete(limits=c(...)) */
+        if (!xf) {
+            snprintf(err, CP_ERRLEN, "scale_x_discrete(limits=) needs a discrete x; "
+                     "a continuous x takes xlim() or scale_x_continuous(limits=)");
+            return -1;
+        }
+        int nd = factor_limits(xf, df->nrow, spec->x_limits, spec->n_x_limits);
+        lim_drop += nd;
+        if (nd) fprintf(stderr, "cinderplot: removed %d rows outside "
+                        "scale_x_discrete(limits=)\n", nd);
+    }
     if (!disc_x && (xc->type != COL_NUM)) {
         snprintf(err, CP_ERRLEN, "x column `%s` is not numeric", spec->x.col); return -1;
     }
@@ -1632,6 +1644,11 @@ int render_plot(const PlotSpec *spec, const DataFrame *df, const char *out,
             snprintf(err, CP_ERRLEN, "column `%s` must be numeric for y", spec->y.col);
             return -1;
         }
+        if (!disc_y && spec->n_y_limits) {
+            snprintf(err, CP_ERRLEN, "scale_y_discrete(limits=) needs a discrete y; "
+                     "a continuous y takes ylim() or scale_y_continuous(limits=)");
+            return -1;
+        }
         if (disc_y) {
             yf = factor_make(df, yc);
             if (spec->y.nlevels
@@ -1647,6 +1664,12 @@ int render_plot(const PlotSpec *spec, const DataFrame *df, const char *out,
                 }
                 yby = bc->num;
                 factor_reorder(yf, df->nrow, yby, spec->y.reorder_fun, spec->y.reorder_desc);
+            }
+            if (spec->n_y_limits) {        /* scale_y_discrete(limits=c(...)) */
+                int nd = factor_limits(yf, df->nrow, spec->y_limits, spec->n_y_limits);
+                lim_drop += nd;
+                if (nd) fprintf(stderr, "cinderplot: removed %d rows outside "
+                                "scale_y_discrete(limits=)\n", nd);
             }
             if (spec->log_y) {
                 snprintf(err, CP_ERRLEN, "scale_y_log%d() cannot apply to a discrete y",
@@ -2314,6 +2337,10 @@ int render_plot(const PlotSpec *spec, const DataFrame *df, const char *out,
             }
         }
     }
+    /* rows outside a discrete limits= were reported where they were dropped
+     * (a row outside both x and y limits is counted twice there and here, so
+     * clamp at 0) */
+    d_na = d_na > lim_drop ? d_na - lim_drop : 0;
     if (d_na) fprintf(stderr, "cinderplot: removed %d rows with missing values\n", d_na);
     if (d_log) fprintf(stderr, "cinderplot: removed %d rows with non-positive values on a log axis\n", d_log);
 
@@ -6405,6 +6432,7 @@ int render_plot(const PlotSpec *spec, const DataFrame *df, const char *out,
                         const char *s;
                         if (tlab->type == COL_STR) s = tlab->str[r];
                         else if (isnan(tlab->num[r])) continue;   /* NA: no label */
+                        else if (tlab->str) s = tlab->str[r];   /* as written: "0.10" */
                         else { char *tmp = cp_xmalloc(32); fmt_num(tlab->num[r], tmp, 32); s = tmp; }
                         /* Blank and NA labels draw nothing at all -- no glyph and,
                          * for the repel geoms, no leader line. ggplot2/ggrepel drop

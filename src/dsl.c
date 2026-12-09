@@ -3735,6 +3735,12 @@ static int parse_term(P *p, PlotSpec *spec) {
                 if (!(v >= 0 && v <= 90))
                     return fail(p, "angle= must be between 0 and 90", "");
                 if (isx) spec->x_angle = v; else spec->y_angle = v;
+            } else if (!strcmp(key, "limits")) {
+                free(key);
+                if (isx ? parse_levels(p, &spec->x_limits, &spec->n_x_limits)
+                        : parse_levels(p, &spec->y_limits, &spec->n_y_limits)) return -1;
+                if (!(isx ? spec->n_x_limits : spec->n_y_limits))
+                    return fail(p, "limits= expects c(\"a\", \"b\", ...)", "");
             } else if (isx && (!strcmp(key, "breaks") || !strcmp(key, "labels"))) {
                 int isb = key[0] == 'b';
                 free(key);
@@ -3744,7 +3750,7 @@ static int parse_term(P *p, PlotSpec *spec) {
                 else { spec->xd_labels = vv; spec->xd_label_names = nm; spec->n_xd_labels = nn; }
             } else
                 return fail(p, "scale_*_discrete() option `%s` not implemented; "
-                            "supported: angle=, expand=, and on x breaks=, labels= "
+                            "supported: angle=, expand=, limits=, and on x breaks=, labels= "
                             "(the coord_polar() ring plot's spoke names)", key);
             skip_ws(p);
             if (*p->s == ',') { p->s++; skip_ws(p); }

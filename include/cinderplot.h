@@ -236,7 +236,7 @@ typedef struct {
     char *name;
     ColType type;
     double *num;    /* COL_NUM: values, NaN for NA/empty */
-    char **str;     /* COL_STR */
+    char **str;     /* COL_STR; also a COL_NUM text column (cp_set_text_cols) */
 } Column;
 /* `backing` owns the raw file image when any COL_STR column points into it;
  * it is NULL once every column typed numeric and the image could be released.
@@ -252,6 +252,9 @@ void cp_set_no_header(int on);   /* headerless input: name columns V1, V2, ... (
 /* One-shot: restrict the *next* df_read_csv() to these column names. Cleared
  * by that call, so whole-matrix readers are unaffected. NULL/0 = keep all. */
 void cp_set_needed_cols(char *const *names, int n);
+/* columns read as numbers that also keep their text as written (the label
+ * column): Column.str is then set on a COL_NUM column too */
+void cp_set_text_cols(char *const *names, int n);
 const Column *df_col(const DataFrame *df, const char *name);
 
 typedef struct { int nlev; char **levels; int *idx; } Factor; /* idx[row] or -1 */
@@ -262,6 +265,10 @@ Factor *factor_make(const DataFrame *df, const Column *c);
  * aesthetic in the error message. Returns 0, or -1 with `err` filled. */
 int factor_relevel(Factor *f, int nrow, char *const *want, int nwant,
                    const char *what, char *err);
+/* scale_*_discrete(limits=): the levels become exactly `want`, in order.
+ * Rows at any other level get idx -1 (the caller drops them); a wanted level
+ * absent from the data keeps an empty slot. Returns the dropped row count. */
+int factor_limits(Factor *f, int nrow, char *const *want, int nwant);
 
 /* ---------- gtable.c: the layout engine ---------- */
 typedef enum { U_PT, U_NULL } UKind;
@@ -926,6 +933,10 @@ typedef struct {
     /* scale_x_discrete(breaks=c(...), labels=c(...)): which x levels are
      * labelled, and what they read (labels named by level, or positional
      * over breaks); the ring plot's spoke names */
+    /* scale_x/y_discrete(limits=c(...)): the axis's levels, in that order;
+     * rows at other values are dropped and a listed value with no rows keeps
+     * its (empty) slot, as ggplot2's discrete limits do */
+    char **x_limits, **y_limits; int n_x_limits, n_y_limits;
     char **xd_breaks; int n_xd_breaks;
     char **xd_labels, **xd_label_names; int n_xd_labels;
     double key_w, key_h;            /* theme(legend.key.width/height/size=), pt;
