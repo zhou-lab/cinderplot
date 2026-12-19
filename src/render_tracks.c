@@ -503,6 +503,8 @@ typedef struct {
     const char *row, *target, *label;
     char chrom[64]; long beg, end;
     Col col; int dash;
+    double lw, inset; int halo;    /* linewidth (ggplot units), pt inset, white halo */
+    const char *key;               /* entry in the box key, NULL = none */
     int placed;                    /* drawn in at least one window */
 } TBox;
 
@@ -518,6 +520,8 @@ static int trk_boxes_load(const PlotSpec *spec, TBox **out, int *n_out, char *er
             b->row = h->row; b->target = h->target; b->label = h->label;
             snprintf(b->chrom, sizeof b->chrom, "%s", h->chrom);
             b->beg = h->beg; b->end = h->end; b->col = h->color; b->dash = h->dash;
+            b->lw = h->lw > 0 ? h->lw : 1; b->inset = h->inset; b->halo = h->halo;
+            b->key = h->key;
             continue;
         }
         DataFrame *df = df_read_csv(h->file, err);
@@ -526,13 +530,18 @@ static int trk_boxes_load(const PlotSpec *spec, TBox **out, int *n_out, char *er
         const Column *bc = df_col(df, "beg"), *ec = df_col(df, "end");
         const Column *kc = df_col(df, "colour"); if (!kc) kc = df_col(df, "color");
         const Column *lc = df_col(df, "label"), *tc = df_col(df, "linetype");
+        const Column *wc = df_col(df, "linewidth"), *yc = df_col(df, "key");
         if (!rc || !cc || !bc || !ec) {
             snprintf(err, CP_ERRLEN, "highlight(\"%s\"): needs columns row, chrom, beg, end "
-                     "(optional: colour, label, linetype)", h->file);
+                     "(optional: colour, label, linetype, linewidth, key)", h->file);
             return -1;
         }
         if (bc->type != COL_NUM || ec->type != COL_NUM) {
             snprintf(err, CP_ERRLEN, "highlight(\"%s\"): beg/end must be numeric", h->file);
+            return -1;
+        }
+        if (wc && wc->type != COL_NUM) {
+            snprintf(err, CP_ERRLEN, "highlight(\"%s\"): linewidth must be numeric", h->file);
             return -1;
         }
         char scratch[64];
@@ -555,6 +564,19 @@ static int trk_boxes_load(const PlotSpec *spec, TBox **out, int *n_out, char *er
             }
             b->beg = (long)bc->num[r]; b->end = (long)ec->num[r];
             b->col = h->color;
+            b->lw = h->lw > 0 ? h->lw : 1; b->inset = h->inset; b->halo = h->halo;
+            if (wc && !isnan(wc->num[r])) {
+                if (!(wc->num[r] > 0)) {
+                    snprintf(err, CP_ERRLEN, "highlight(\"%s\"): row %d linewidth %g "
+                             "(need > 0)", h->file, r + 2, wc->num[r]);
+                    return -1;
+                }
+                b->lw = wc->num[r];
+            }
+            if (yc && yc->type == COL_STR && yc->str[r] && *yc->str[r]) b->key = yc->str[r];
+            else if (yc && yc->type == COL_NUM && !isnan(yc->num[r])) {
+                char *t = cp_xmalloc(32); snprintf(t, 32, "%.15g", yc->num[r]); b->key = t;
+            }
             if (kc && kc->type == COL_STR && kc->str[r] && *kc->str[r]
                 && parse_color(kc->str[r], &b->col)) {
                 snprintf(err, CP_ERRLEN, "highlight(\"%s\"): row %d colour `%s` invalid "
@@ -1355,11 +1377,22 @@ int render_tracks(const PlotSpec *spec, const char *out,
                          "types are being added one at a time");
                 return -1;
             }
-        if (3 + 2 * nwin >= GT_MAXDIM) {
-            snprintf(err, CP_ERRLEN, "regions(): %d windows exceeds the layout's "
-                     "%d-column limit", nwin, GT_MAXDIM);
-            return -1;
-        }
+    }
+    /* regions(ncol=|nrow=): wrap the windows into rows of `wcol`, as
+     * facet_wrap() does. Each row is a table of its own -- the whole track
+     * stack, its row names and its own title/axis -- stacked down the page,
+     * so the per-window width weighting below still holds within a row. */
+    int wcol = nwin, wrows = 1;
+    if (wins && (spec->regions_ncol || spec->regions_nrow)) {
+        wcol = spec->regions_ncol ? spec->regions_ncol
+                                  : (nwin + spec->regions_nrow - 1) / spec->regions_nrow;
+        if (wcol > nwin) wcol = nwin;
+        wrows = (nwin + wcol - 1) / wcol;
+    }
+    if (wins && 5 + 2 * wcol >= GT_MAXDIM) {
+        snprintf(err, CP_ERRLEN, "regions(): %d windows in a row exceeds the layout's "
+                 "%d-column limit; wrap them with regions(ncol=)", wcol, GT_MAXDIM);
+        return -1;
     }
 
     /* Window widths. bp span is the obvious weight, but it is the wrong one when
@@ -1507,6 +1540,68 @@ int render_tracks(const PlotSpec *spec, const char *out,
         rmargin = fmax(rmargin, HALF_LINE + leg_across + MARGIN);
     }
 
+    /* highlight() boxes, flattened once; drawn per window below */
+    TBox *boxes = NULL; int nboxes = 0;
+    if (spec->nhls > 0) {
+        if (trk_boxes_load(spec, &boxes, &nboxes, err)) return -1;
+        int nmat = 0; const char *mname = NULL;
+        for (int i = 0; i < ntr; i++)
+            if (spec->tobjs[i].type == TRK_MATRIX) { nmat++; mname = spec->tobjs[i].name; }
+        for (int b = 0; b < nboxes; b++) {
+            if (!boxes[b].target && nmat > 1) {
+                snprintf(err, CP_ERRLEN, "highlight(): %d matrix() tracks in the spec; "
+                         "say which with name=", nmat);
+                return -1;
+            }
+            if (boxes[b].target) {
+                int hit = 0;
+                for (int i = 0; i < ntr; i++)
+                    if (spec->tobjs[i].type == TRK_MATRIX && spec->tobjs[i].name
+                        && !strcmp(spec->tobjs[i].name, boxes[b].target)) hit = 1;
+                if (!hit) {
+                    snprintf(err, CP_ERRLEN, "highlight(name=\"%s\"): no matrix() track has "
+                             "that name%s%s%s", boxes[b].target,
+                             mname ? " (the matrix is named `" : "", mname ? mname : "",
+                             mname ? "`)" : "");
+                    return -1;
+                }
+            }
+        }
+    }
+
+    /* The box key: one stroked square per distinct key (the file's `key`
+     * column, or key= on a call), in first-appearance order, drawn with the
+     * first such box's colour, linetype and width. Titled by labs(colour=).
+     * It sits in the right margin of the boxed matrix's row, under legend()
+     * when there is one. */
+    const char **bk_lab = NULL; const TBox **bk_box = NULL; int nbk = 0, bk_ti = -1;
+    double bk_across = 0, bk_h = 0;
+    for (int b = 0; b < nboxes; b++) {
+        if (!boxes[b].key) continue;
+        int seen = 0;
+        for (int k = 0; k < nbk && !seen; k++) seen = !strcmp(bk_lab[k], boxes[b].key);
+        if (seen) continue;
+        bk_lab = cp_xrealloc(bk_lab, (size_t)(nbk + 1) * sizeof *bk_lab);
+        bk_box = cp_xrealloc(bk_box, (size_t)(nbk + 1) * sizeof *bk_box);
+        bk_lab[nbk] = boxes[b].key; bk_box[nbk] = &boxes[b]; nbk++;
+        if (bk_ti < 0)
+            for (int i = 0; i < ntr; i++)
+                if (spec->tobjs[i].type == TRK_MATRIX
+                    && (!boxes[b].target || (spec->tobjs[i].name
+                                             && !strcmp(spec->tobjs[i].name, boxes[b].target)))) {
+                    bk_ti = i; break;
+                }
+    }
+    if (nbk) {
+        bk_across = cp_key_across_pt(cr, (char *const *)bk_lab, nbk);
+        bk_h = nbk * LEG_GRID + (nbk - 1) * LEG_GAP;
+        if (spec->lab_colour) {
+            bk_across = fmax(bk_across, text_w(cr, SZ_TRACK, spec->lab_colour));
+            bk_h += baseH + TXT_GAP;
+        }
+        rmargin = fmax(rmargin, HALF_LINE + bk_across + MARGIN);
+    }
+
     /* ---- measure left label column from track names + matrix sample names ---- */
     double labw = 0;
     for (int i = 0; i < ntr; i++) {
@@ -1567,7 +1662,7 @@ int render_tracks(const PlotSpec *spec, const char *out,
         double fixed = MARGIN + titleh + (title ? HALF_LINE * 0.3 : 0) + gaps + axisr + MARGIN;
         double ah = fixed + per_u * sumw;
         if (w_pt <= 0) w_pt = fmin(AUTO_MAX_PT, fmax(AUTO_MIN_PT, aw));
-        if (h_pt <= 0) h_pt = fmin(AUTO_MAX_PT, fmax(AUTO_MIN_PT, ah));
+        if (h_pt <= 0) h_pt = fmin(AUTO_MAX_PT * wrows, fmax(AUTO_MIN_PT, ah * wrows));
     }
 
     /* switch from the scratch measuring context to the real output surface */
@@ -1578,6 +1673,11 @@ int render_tracks(const PlotSpec *spec, const char *out,
 
     double panel_w = w_pt - MARGIN - labw - (labw > 0 ? lab_pad : 0) - rmargin;  /* pt */
 
+    double row_hpt = h_pt / wrows;      /* each wrapped row's share */
+    Grob *g;
+    for (int rb = 0; rb < wrows; rb++) {
+    int w_lo = rb * wcol, w_hi = w_lo + wcol < nwin ? w_lo + wcol : nwin;
+    int nwr = w_hi - w_lo;
     /* ---- outer gtable: [MARGIN|label|gap|PANEL|MARGIN] cols;
      * [MARGIN|title|gap| tracks+gaps |axis|MARGIN] rows ---- */
     GTable *T = cp_xcalloc(1, sizeof(GTable));
@@ -1585,14 +1685,30 @@ int render_tracks(const PlotSpec *spec, const char *out,
      * column and the gaps between them are real, empty columns -- that is what
      * makes the break visible, and it is why every track's boundaries line up:
      * they all span the same column set. */
-    T->ncol = 3 + 2 * nwin;                   /* ... + trailing right margin */
+    /* A short last row keeps the cell size of the full rows: an empty
+     * column takes up the weight its missing windows would have had. */
+    double row_wsum = 0, filler = 0;
+    for (int wi = w_lo; wi < w_hi; wi++) row_wsum += wweight ? wweight[wi] : 1;
+    if (wrows > 1 && nwr < wcol) {
+        double full = 0; int nfull = 0;
+        for (int r2 = 0; r2 < wrows; r2++)
+            if ((r2 + 1) * wcol <= nwin) {
+                for (int wi = r2 * wcol; wi < (r2 + 1) * wcol; wi++) full += wweight[wi];
+                nfull++;
+            }
+        double avg_w = nfull ? full / (nfull * wcol) : row_wsum / nwr;
+        filler = avg_w * wcol - row_wsum;
+        if (filler < 0) filler = 0;
+    }
+    T->ncol = 3 + 2 * nwr + (filler > 0 ? 2 : 0);   /* ... + trailing right margin */
     T->colw[0] = upt(MARGIN);
     T->colw[1] = upt(labw);
     T->colw[2] = upt(labw > 0 ? lab_pad : 0);
-    for (int wi = 0; wi < nwin; wi++) {
-        T->colw[3 + 2 * wi] = unull(wweight ? wweight[wi] : (double)(rend - rstart));
-        if (wi < nwin - 1) T->colw[4 + 2 * wi] = upt(GAP_PT);
+    for (int k = 0; k < nwr; k++) {
+        T->colw[3 + 2 * k] = unull(wweight ? wweight[w_lo + k] : (double)(rend - rstart));
+        if (k < nwr - 1 || filler > 0) T->colw[4 + 2 * k] = upt(GAP_PT);
     }
+    if (filler > 0) T->colw[3 + 2 * nwr] = unull(filler);
     T->colw[T->ncol - 1] = upt(rmargin);
     int CC = 3;                               /* set per window in the loop below */
 #define TRK(i) (3 + 2 * (i))
@@ -1618,51 +1734,22 @@ int render_tracks(const PlotSpec *spec, const char *out,
         double fixed_h = 0, null_h = 0;
         for (int r = 0; r < T->nrow; r++)
             if (T->rowh[r].k == U_PT) fixed_h += T->rowh[r].v; else null_h += T->rowh[r].v;
-        per_h = null_h > 0 ? fmax(0, h_pt - fixed_h) / null_h : 0;
+        per_h = null_h > 0 ? fmax(0, row_hpt - fixed_h) / null_h : 0;
     }
 
-    /* highlight() boxes, flattened once; drawn per window below */
-    TBox *boxes = NULL; int nboxes = 0;
-    if (spec->nhls > 0) {
-        if (trk_boxes_load(spec, &boxes, &nboxes, err)) return -1;
-        int nmat = 0; const char *mname = NULL;
-        for (int i = 0; i < ntr; i++)
-            if (spec->tobjs[i].type == TRK_MATRIX) { nmat++; mname = spec->tobjs[i].name; }
-        for (int b = 0; b < nboxes; b++) {
-            if (!boxes[b].target && nmat > 1) {
-                snprintf(err, CP_ERRLEN, "highlight(): %d matrix() tracks in the spec; "
-                         "say which with name=", nmat);
-                return -1;
-            }
-            if (boxes[b].target) {
-                int hit = 0;
-                for (int i = 0; i < ntr; i++)
-                    if (spec->tobjs[i].type == TRK_MATRIX && spec->tobjs[i].name
-                        && !strcmp(spec->tobjs[i].name, boxes[b].target)) hit = 1;
-                if (!hit) {
-                    snprintf(err, CP_ERRLEN, "highlight(name=\"%s\"): no matrix() track has "
-                             "that name%s%s%s", boxes[b].target,
-                             mname ? " (the matrix is named `" : "", mname ? mname : "",
-                             mname ? "`)" : "");
-                    return -1;
-                }
-            }
-        }
-    }
-
-    Grob *g;
     double leg_top = 1, leg_bot = 0;          /* the matrix band, npc of its row */
+    double bk_top = 1, bk_bot = 0;            /* the boxed matrix's band */
     if (title && !wins) {
         g = gt_add(T, G_TEXT, 1, CC, 1, CC);
         g->str = title; g->size = sz_title; g->col = C_BLACK;
         g->tx = 0; g->ty = 1; g->hj = 0; g->va = V_TOP;
     }
-    for (int wi = 0; wi < nwin; wi++) {
+    for (int wi = w_lo; wi < w_hi; wi++) {
       /* Rebind the window: CC selects this window's column and x0/x1 -- which
        * NPCX closes over -- its coordinate span. Every track below therefore
        * draws into the same segmented axis without knowing about the others,
        * which is what makes the boundaries align down the stack. */
-      CC = 3 + 2 * wi;
+      CC = 3 + 2 * (wi - w_lo);
       if (wins) {
           snprintf(chrom, sizeof chrom, "%s", wins[wi].chrom);
           rstart = wins[wi].beg; rend = wins[wi].end;
@@ -1697,9 +1784,9 @@ int render_tracks(const PlotSpec *spec, const char *out,
        * to the space they actually get rather than to the figure as a whole. */
       double win_pt = panel_w;
       if (wins) {
-          double wsum = 0;
-          for (int k = 0; k < nwin; k++) wsum += wweight[k];
-          win_pt = wsum > 0 ? (panel_w - GAP_PT * (nwin - 1)) * wweight[wi] / wsum
+          double wsum = row_wsum + filler;
+          int ngap = nwr - 1 + (filler > 0);
+          win_pt = wsum > 0 ? (panel_w - GAP_PT * ngap) * wweight[wi] / wsum
                             : panel_w;
       }
 
@@ -2037,6 +2124,7 @@ int render_tracks(const PlotSpec *spec, const char *out,
             double lblband = cell_pt > 0 ? (lbl_pt + lab_pad) / cell_pt : 0.10;  /* labels + lab_pad gap */
             double lbltop  = cell_pt > 0 ? lbl_pt / cell_pt : lblband * 0.85;    /* label tops = lab_pad below heatmap */
             if (lg && i == li) { leg_top = hmtop; leg_bot = lblband; }
+            if (i == bk_ti) { bk_top = hmtop; bk_bot = lblband; }
             if (gx_mode) {
                 /* Draw ONLY the cells that exist, each at its own coordinate.
                  * Not a full-width raster: a 20 kb window is mostly not-a-CpG,
@@ -2163,13 +2251,26 @@ int render_tracks(const PlotSpec *spec, const char *out,
                 double bx0 = (double)c0 / nc, bx1 = (double)(c1 + 1) / nc;
                 double by1 = hmtop - (double)rr / nr * (hmtop - lblband);
                 double by0 = hmtop - (double)(rr + 1) / nr * (hmtop - lblband);
-                double *px = cp_xmalloc(5 * sizeof(double)), *py = cp_xmalloc(5 * sizeof(double));
-                px[0] = bx0; py[0] = by0; px[1] = bx1; py[1] = by0;
-                px[2] = bx1; py[2] = by1; px[3] = bx0; py[3] = by1;
-                px[4] = bx0; py[4] = by0;
-                g = gt_add(T, G_POLYLINE, R, CC, R, CC);
-                g->n = 5; g->px = px; g->py = py; g->col = bx->col;
-                g->lw = lw_pt(1); g->dash = bx->dash; g->clip = 1;
+                if (bx->inset > 0) {
+                    /* pull each edge in, but never past the box's centre */
+                    double ix = win_pt > 0 ? bx->inset / win_pt : 0;
+                    double iy = cell_pt > 0 ? bx->inset / cell_pt : 0;
+                    ix = fmin(ix, (bx1 - bx0) * 0.25); iy = fmin(iy, (by1 - by0) * 0.25);
+                    bx0 += ix; bx1 -= ix; by0 += iy; by1 -= iy;
+                }
+                for (int pass = bx->halo ? 0 : 1; pass < 2; pass++) {
+                    double *px = cp_xmalloc(5 * sizeof(double)), *py = cp_xmalloc(5 * sizeof(double));
+                    px[0] = bx0; py[0] = by0; px[1] = bx1; py[1] = by0;
+                    px[2] = bx1; py[2] = by1; px[3] = bx0; py[3] = by1;
+                    px[4] = bx0; py[4] = by0;
+                    g = gt_add(T, G_POLYLINE, R, CC, R, CC);
+                    g->n = 5; g->px = px; g->py = py; g->clip = 1;
+                    if (pass == 0) {           /* the halo: solid white, wider */
+                        g->col = C_WHITE; g->lw = lw_pt(bx->lw) + 1.0;
+                    } else {
+                        g->col = bx->col; g->lw = lw_pt(bx->lw); g->dash = bx->dash;
+                    }
+                }
                 if (bx->label) {                   /* tiny corner tag, box colour */
                     double lsz = sz_samp * 0.8;
                     double lh = cell_pt > 0 ? font_h(cr, lsz) / cell_pt : 0.02;
@@ -2227,7 +2328,7 @@ gx_no_fan:
              * gutter shared with signal(); the left-most window writes it */
             draw_row_gutter(T, cr, R, CC, t, rcs[i], nrcs[i], ann[i], m->rowname, m->roword, nr,
                             hmtop, hmtop - lblband, labw, cell_pt, sz_samp,
-                            !t->hide_rownames && wi == 0, wi == 0);
+                            !t->hide_rownames && wi == w_lo, wi == w_lo);
         } else if (t->type == TRK_SIGNAL) {
             /* Strips stacked like matrix() rows, one per sample, top to
              * bottom in file order; inside a strip one line per series at
@@ -2384,7 +2485,7 @@ gx_no_fan:
               g->col = bbh; g->sub = 1; g->stroke = 1; g->lw = lw_pt(0.5) * cp_line_scale; g->clip = 1;
               g->x0 = 0; g->x1 = 1; g->y0 = 0; g->y1 = 1; }
             draw_row_gutter(T, cr, R, CC, t, rcs[i], nrcs[i], ann[i], d->stripname, ident, ns,
-                            1.0, 1.0, labw, cell_pt, sz_samp, wi == 0, wi == 0);
+                            1.0, 1.0, labw, cell_pt, sz_samp, wi == w_lo, wi == w_lo);
         }
     }
       if (!has_matrix) {
@@ -2407,7 +2508,7 @@ gx_no_fan:
     /* ---- the legend, in the right-margin column of the matrix track's row,
      * centred on its heatmap band; the same key/colourbar grobs heatmap mode
      * emits, so the two modes cannot disagree on what a key looks like ---- */
-    if (lg) {
+    if (lg && rb == 0) {
         int R = TRK(li), C = T->ncol - 1;
         double wgt = spec->tobjs[li].height > 0 ? spec->tobjs[li].height : 1;
         double ch_pt = wgt * per_h > 0 ? wgt * per_h : 1, cw_pt = rmargin;
@@ -2429,6 +2530,45 @@ gx_no_fan:
         }
     }
 
+    if (nbk && rb == 0 && bk_ti >= 0) {
+        int R = TRK(bk_ti), C = T->ncol - 1;
+        double wgt = spec->tobjs[bk_ti].height > 0 ? spec->tobjs[bk_ti].height : 1;
+        double ch_pt = wgt * per_h > 0 ? wgt * per_h : 1, cw_pt = rmargin;
+        double sx = HALF_LINE / cw_pt;
+        double top;
+        if (lg && li == bk_ti)                  /* legend() keeps its place; under it */
+            top = (leg_top + leg_bot) / 2 - leg_h / ch_pt / 2 - 2 * LEG_GAP / ch_pt;
+        else top = (bk_top + bk_bot) / 2 + bk_h / ch_pt / 2;
+        if (spec->lab_colour) {
+            g = gt_add(T, G_TEXT, R, C, R, C);
+            g->str = spec->lab_colour; g->size = SZ_TRACK; g->col = C_BLACK;
+            g->tx = sx; g->ty = top; g->hj = 0; g->va = V_TOP;
+            top -= (baseH + TXT_GAP) / ch_pt;
+        }
+        double gw = LEG_GRID / cw_pt, gh = LEG_GRID / ch_pt, gap = LEG_GAP / ch_pt;
+        for (int k = 0; k < nbk; k++) {
+            const TBox *bx = bk_box[k];
+            double y1 = top - k * (gh + gap), y0 = y1 - gh;
+            double in_x = 1.0 / cw_pt, in_y = 1.0 / ch_pt;   /* keep the stroke inside */
+            for (int pass = bx->halo ? 0 : 1; pass < 2; pass++) {
+                double *px = cp_xmalloc(5 * sizeof(double)), *py = cp_xmalloc(5 * sizeof(double));
+                px[0] = sx + in_x; py[0] = y0 + in_y; px[1] = sx + gw - in_x; py[1] = y0 + in_y;
+                px[2] = sx + gw - in_x; py[2] = y1 - in_y; px[3] = sx + in_x; py[3] = y1 - in_y;
+                px[4] = px[0]; py[4] = py[0];
+                g = gt_add(T, G_POLYLINE, R, C, R, C);
+                g->n = 5; g->px = px; g->py = py;
+                if (pass == 0) { g->col = C_WHITE; g->lw = lw_pt(bx->lw) + 1.0; }
+                else { g->col = bx->col; g->lw = lw_pt(bx->lw); g->dash = bx->dash; }
+            }
+            g = gt_add(T, G_TEXT, R, C, R, C);
+            g->str = (char *)bk_lab[k]; g->size = SZ_LEGEND_TEXT; g->col = C_BLACK;
+            g->tx = sx + gw + TXT_GAP / cw_pt; g->ty = y1 - gh / 2; g->hj = 0; g->va = V_INKCENTER;
+        }
+    }
+    gt_resolve(T, 0, rb * row_hpt, w_pt, row_hpt);
+    gt_render(T, cr);
+    }   /* wrapped rows */
+
     if (nboxes) {
         int lost = 0;
         for (int b = 0; b < nboxes; b++) lost += !boxes[b].placed;
@@ -2438,9 +2578,6 @@ gx_no_fan:
                     lost, nboxes, nboxes == 1 ? "" : "es",
                     lost == 1 ? "was" : "were");
     }
-
-    gt_resolve(T, 0, 0, w_pt, h_pt);
-    gt_render(T, cr);
 
     cairo_destroy(cr);
     cairo_status_t st = cp_surface_emit(surf, out);

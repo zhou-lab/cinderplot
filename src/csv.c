@@ -430,13 +430,25 @@ int factor_limits(Factor *f, int nrow, char *const *want, int nwant) {
     return ndrop;
 }
 
+/* A data level against a levels= entry. A TSV cell cannot hold a raw newline,
+ * so a strip line break arrives as the two characters `\n`, while "\n" in a DSL
+ * string is a real newline; the two spellings name the same level, so
+ * levels=c("A\nB") and levels=c("A\\nB") both match the cell `A\nB`. */
+int level_eq(const char *data, const char *want) {
+    for (;; data++, want++) {
+        if (data[0] == '\\' && data[1] == 'n' && want[0] == '\n') { data++; continue; }
+        if (*data != *want) return 0;
+        if (!*data) return 1;
+    }
+}
+
 int factor_relevel(Factor *f, int nrow, char *const *want, int nwant,
                    const char *what, char *err) {
     int *pos = cp_xmalloc(f->nlev * sizeof(int));   /* old level -> new slot */
     for (int i = 0; i < f->nlev; i++) {
         pos[i] = -1;
         for (int j = 0; j < nwant; j++)
-            if (!strcmp(f->levels[i], want[j])) { pos[i] = j; break; }
+            if (level_eq(f->levels[i], want[j])) { pos[i] = j; break; }
         if (pos[i] < 0) {
             snprintf(err, CP_ERRLEN, "levels= for %s does not list `%s`, which "
                      "occurs in the data; levels= must name every value", what,

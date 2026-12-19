@@ -83,7 +83,10 @@ giving that file's columns; substitute your own file.
   axis.title=element_text(size=12), legend.text=element_text(size=10))`.
 - `--editable-svg` (with an `.svg` output) writes every label as its own
   `<text>` element with a single x/y — svglite-style, retypable in Inkscape/
-  Illustrator, never a per-glyph dx/dy list. Superscript axis labels become a
+  Illustrator, never a per-glyph dx/dy list. A `geom_text()`/`annotate("text")`
+  label with hjust 0.5 or 1 is written at its anchor with `text-anchor`, so a
+  viewer that sets it in a narrower stand-in font still ends a right-aligned
+  label at its value. Superscript axis labels become a
   base + raised-exponent pair; rotated labels carry one `matrix()` transform.
   Set `CINDERPLOT_EDITABLE_SVG=1` in the environment to make it your personal
   default; `--outline-svg` overrides the env var for one render. The tool
@@ -129,7 +132,15 @@ giving that file's columns; substitute your own file.
   holding all four corner columns (x/xend + y/yend) draws one rect per row,
   with a mapped colour/fill read from that file through the same scale as the
   main data; without y/yend it is a region-highlight band spanning the panel
-  height. Every other layer file reads a mapped colour the same way, and takes
+  height. ggplot2's corner mapping works on that layer:
+  `geom_rect(data="bands.tsv", aes(xmin=lo, xmax=hi, ymin=-Inf, ymax=Inf),
+  fill="grey95")` reads its own columns, and `-Inf`/`Inf` is the panel edge.
+  On a discrete axis a number is a slot position (level i at i, per panel
+  under free scales), so `lo=i-0.5, hi=i+0.5` on alternate rows draws row
+  bands, also under `coord_flip()`. The layer aes() needs data=. A segment's
+  `xend` on a discrete x may name a level (`aes(x=type, xend=type, y=q1,
+  yend=q3)` from a summary file draws one bar per category); it must be one
+  of x's levels, else the segment is dropped with a warning. Every other layer file reads a mapped colour the same way, and takes
   part in training the axes. Under facets, a layer file carrying the faceting
   column is split by it, one panel's rows per panel; a file without that
   column is drawn in every panel, as in ggplot2. With
@@ -438,7 +449,10 @@ cinderplot 'dart.csv + aes(x=factor(sp), y=factor(ring), fill=v, group=grp)
   text (degrees CCW), with hjust applied in the rotated frame — the standing
   per-bar label; vjust with angle errors. `geom_text(angle=, hjust=)` takes
   the same; the `aes(label=)` column prints as written in the file, so a
-  pre-formatted `0.10` stays `0.10` even though the column reads as numbers;
+  pre-formatted `0.10` stays `0.10` even though the column reads as numbers,
+  and a `\n` (backslash, n) in a label cell breaks the line, as `"\n"` in an R
+  label does (readr's `write_tsv` writes a real newline unquoted, which no
+  TSV reader can split, so write the two characters);
   `geom_text()`/`geom_label()` take `vjust=` in ggplot2's units
   (any value: 0 rests the text on y, 1 hangs it below, `vjust=-0.6` lifts a
   value label clear of the dot at y, whatever the y range) beside `nudge_y=`
@@ -592,6 +606,15 @@ the automatic shape wraps 8 panels 3-per-row, which puts the pairs you meant to
 compare in different rows, and `levels=` cannot fix that because it controls
 order and not wrap width.
 
+A facet level containing `\n` (the two characters, since a TSV cell cannot hold
+a raw newline) breaks its strip into lines, as `"\n"` in a ggplot2 strip label
+does, and the strip row grows to the tallest label. This is the place for
+per-panel statistics (`"ESCA: Squamous-\nR2 adj. 0.83, FDR 6e-10"`), which
+never collide with the data. Layer files still match the panel by the level
+as written. In `levels=` write the level either way: `"A\nB"` (a DSL newline)
+and `"A\\nB"` both match the cell `A\nB`, as they do in every `levels=`.
+facet_grid's rotated row strips stay single-line.
+
 `facet_wrap(scales=)` takes `fixed` (default), `free_x`, `free_y`, `free`,
 or `free_colour`, or a list of them -- `scales=c("free", "free_colour")`
 frees the axes AND the colour scale. `free_colour` frees the COLOUR scale per facet (no ggplot2
@@ -612,7 +635,11 @@ size a vertical bar too (default 12 x 80 pt; horizontal 80 x 10) -- the
 `coord_polar()` ring bars, the heatmap legend() bars and the track
 colourbar as well: `guides(fill=guide_colourbar(barheight=unit(60, "pt"),
 barwidth=unit(9, "pt")))` (a standing bar is barheight long, a flat one
-barwidth; the heatmap/track default is 28 x 4 mm).
+barwidth; the heatmap/track default is 28 x 4 mm). A heatmap side legend
+(`right_of`/`left_of`) takes `direction="horizontal"` too: the bar lies flat
+under its title, labels beneath. Heatmap legend titles follow
+`theme(legend.title=element_text(size=))`, and a standing bar's title clears
+the top break's label, which is centred on the bar's end.
 `guide_colourbar(label.theme=element_text(size=10))` sets the bar's tick
 labels apart from `legend.text=` (grammar mode), ggplot2's spelling.
 `guides(colour=guide_legend(ncol=N))` folds a long discrete legend
@@ -704,7 +731,9 @@ or `scale_y_discrete(angle=N)`, `0..90`; `angle=0` forces horizontal.
 `scale_x_continuous(angle=N)` leans a numeric axis the same way (never
 automatically) — the case of category names put on a numeric x with
 `breaks=`/`labels=c(...)`. Only the bottom axis leans: `scale_y_*(angle=)`
-is an error unless `coord_flip()` puts y at the bottom.
+is an error unless `coord_flip()` puts y at the bottom. In heatmap mode
+`scale_x_discrete(angle=N)` leans the column names (default: on end, 90°),
+each name ending at its column, as ggplot2's `axis.text.x` `angle=, hjust=1`.
 
 There is **no category limit** on a discrete axis. Omitting `--size` fits the
 canvas to the figure (panels, categories, label lengths) rather than defaulting
@@ -767,7 +796,9 @@ compact; the default sits it above. On a thin vertical band (`right_of`/
 `left_of`, a one-hot side matrix) `title.side="bottom"` stands the title on
 end under it, reading upward with its end at the band, and `title.angle=90`
 does the same above it (ComplexHeatmap's `annotation_name_rot=90`); flat
-titles over 18 such bands ran together. Size them with
+titles over 18 such bands ran together. On end below the band is the default
+for a vertical band's title, as ComplexHeatmap names row annotations; give
+`title.side="top"` for a flat title above it. Size them with
 `theme(axis.title=element_text(size=))`. An unanchored `legend()` keys the
 object before it unless that band says `show.legend=FALSE`; then it keys
 the heatmap. A long band drawn as vectors emits one
@@ -786,7 +817,12 @@ end (ComplexHeatmap's `column_title_rot=90`), shrinking them toward 4pt when
 the runs are too narrow to hold one line each, so forty runs read as forty
 labels; `label.colour="black"` sets the text ink (default: each level's own
 colour, which is unreadable for light hues), the leader keeping the run's
-colour.
+colour. `label.size=10` fixes the label size in pt instead: nothing shrinks,
+and labels the runs cannot hold spread across the whole figure width on
+longer leaders that fan out (journals need 8 pt or more; ggrepel's
+`direction="x"`). `label.min.size=8` keeps the shrink but stops it at 8 pt,
+then spreads the same way. Give one or the other. If the labels need more
+than the figure width, cinderplot warns; widen `--size` or lower the size.
 **A heatmap with no `legend()` is keyed automatically**, as in
 ComplexHeatmap: the first `heatmap()` gets a colour bar (or key) on its
 right, titled by its `name=` (or `labs(fill=)`); `--no-legend`,
@@ -844,7 +880,11 @@ cells fall under ~4pt, where the lines would out-ink the fills.
 `labels=on` prints each cell's value — the confusion-matrix / parameter-grid
 staple (`geom_tile() + geom_text(aes(label=))`). One font size is fitted to the
 cells, and each number switches black/white against its fill's luminance; under
-4pt of text the labels drop with a warning.
+4pt of text the labels drop with a warning. NA and empty cells take
+`na.value` and print no label. Numbers print to three significant digits
+(0.10 as `0.1`); `label.format="%.2f"` gives them a fixed format instead
+(ComplexHeatmap's `sprintf()` in `cell_fun`): exactly one `f`/`e`/`g`
+conversion, `%%` for a literal percent sign.
 
 `highlight("row","col"[, colour="red"][, name="m"])` draws a bounding box on one
 cell, addressed by its row and column names (so clustering cannot move the box
@@ -961,6 +1001,7 @@ cinderplot 'data/celltype68.tre + geom_tree()
 `geom_tippoint()` does the same at the tips. Input is **long form**: several
 rows for one name draw several marks stacked back along its branch, so a node
 belonging to three categories shows three dots. Names with no row get no mark.
+With no `data=`, either point geom draws one plain black mark per tip or node.
 
 **Clades** -- ggtree's verbs, keyed the same way (first column: node id or
 name). `geom_hilight(data="clades.tsv", fill=lineage[, alpha=0.5])` shades
@@ -974,17 +1015,26 @@ ggplot2; give one alone and it colours both, so a lineage keeps one colour
 (`Unassigned="#BDBDBD"` greys those tips). Without either, a clade shares
 the hue its level has in a `geom_tippoint()`/`geom_nodepoint()` join, so a
 lineage's sector and its tips match.
-`geom_cladelab(data=, label=col[, sublabel=col][, fill=col])` puts a filled
+`geom_cladelab(data=, label=col[, sublabel=col][, fill=col][, size=pt])` puts a filled
 box at the clade's outer edge with the label and an optional smaller second
 line ("Carcinomas" / "(e.g. colon cancers)"); boxes that would overlap are
-pushed outward. `geom_tree(linewidth=0.2)` (ggtree's `size=`, ggplot units,
+pushed outward. `size=8` sets the box title in pt whatever `--font-size` is (the
+second line is 0.8 of it). Under a fixed `--size` a circular tree's boxes go
+into the free space round the ring, each as near its clade's direction as it
+fits, so they can sit to one side of it. `geom_tree(linewidth=0.2)` (ggtree's `size=`, ggplot units,
 default 0.5) thins the branches of a dense tree; `geom_tree(colour=NA)`
 hides them so the sectors
 carry the picture, and `geom_tippoint(size=)` sizes the tip marks (ggplot
 mm). A circular tree without tip labels sizes its ring for points, not
 labels, and with no `--size` a circular tree's canvas is cropped to what is
 drawn (branches, sectors, points, clade boxes, labels), so a lopsided tree
-gets no blank margins; an explicit `--size` is kept exactly.
+gets no blank margins; an explicit `--size` is kept exactly, and the ring
+then takes whatever room the tip labels and clade boxes leave (ggtree), so
+`--font-size 12.5 --size 7.5x6` draws the text at its final size and the tree
+as large as the slot allows. Without `--size` the canvas grows with
+`--font-size`, because the ring is sized from the text. The key is titled by
+`labs(colour=)` (point and label keys) or `labs(fill=)` (clade shading); either
+names the tree's one key when the other is unset.
 
 ```sh
 # template: clades.tsv = node (id or name), lineage, sub
@@ -1270,6 +1320,14 @@ matrix track is present, so a cell is about the same width in every window.
 Supported inside `regions()` so far: `matrix()`, `genes()`, `interval()`,
 `signal()`.
 
+Too many windows for one row: `regions("windows.bed", ncol=8)` (or `nrow=3`)
+wraps them into rows, as `facet_wrap(ncol=)` does. Each row repeats the whole
+track stack with its own row names, titles and axes; rows share the height
+equally (an auto height grows with the row count). Widths still follow the
+column count within a row, and a short last row keeps the full rows' cell
+width rather than stretching. `legend()` and the box key sit beside the
+first row.
+
 **Marking calls on a `matrix()` track** — `highlight()` again, addressed by
 sample row and genomic span rather than row and column:
 
@@ -1291,11 +1349,23 @@ matrix track when there is more than one.
 
 For many boxes — a classifier's output over a `regions()` grid — give a file
 instead: `highlight("boxes.tsv", name="beta")` with columns
-`row chrom beg end [colour] [label] [linetype]`, one box per line and no cap
-(the inline form is capped at 64 calls). Under `regions()` each box lands in
-whichever panel contains its span; a box outside every panel, or covering no
-probe column, warns on stderr rather than failing the figure. An unknown
-sample row is an error.
+`row chrom beg end [colour] [label] [linetype] [linewidth] [key]`, one box per
+line and no cap (the inline form is capped at 64 calls). Under `regions()` each
+box lands in whichever panel contains its span; a box outside every panel, or
+covering no probe column, warns on stderr rather than failing the figure. An
+unknown sample row is an error.
+
+- **Key** — a `key` column (or `key="retention"` on an inline call) names each
+  box's category, and a key of stroked squares is drawn in the right margin,
+  one entry per distinct key in file order, in the first such box's colour,
+  linetype and width; `labs(colour="mode")` titles it. This is the
+  `geom_rect(aes(colour=category), fill=NA) + scale_colour_manual()` legend.
+- **Weight** — a `linewidth` column (ggplot units, default 1; `linewidth=` on
+  the call sets the default) thins the boxes the eye should pass over.
+- **Separation** — `inset=0.6` pulls every edge in by that many pt, so boxes on
+  adjacent rows stay two lines instead of merging; `halo=TRUE` strokes white
+  under each box so a blue box reads on blue cells. Both go on the call, file
+  form or inline.
 
 ### 5. Chord diagram — circlize's chordDiagram() defaults, its own mode
 

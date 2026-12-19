@@ -37,9 +37,24 @@ static uint32_t col_argb(Col c) {
 /* Legend geometry (LEG_*) lives in the header beside legend.c, which draws
  * the key and the colourbar for this mode and the track browser alike. */
 #define ANN_LEAD (3.5 * MM)         /* in-situ label leader horizontal span (pt) */
+/* a horizontal band's leader drop: label.size=/label.min.size= let the labels
+ * spread far past their runs, and a leader that short then lies almost flat */
+#define ANN_LEAD_H(o) ((o)->label_size > 0 || (o)->label_min_size > 0 ? 3 * ANN_LEAD : ANN_LEAD)
+/* labels=data run labels: annotation(label.size=) in pt, else the row-name size */
+#define ANN_LAB_SZ(o) ((o)->label_size > 0 ? (o)->label_size : SZ_AXTITLE(SZ_BASE))
 #define HM_CELL_BASE 8.0            /* auto-fit: target heatmap cell edge (pt) */
 #define HM_MIN_PT (2.0 * 72)        /* auto-fit: figure size clamps */
 #define HM_MAX_PT (30.0 * 72)
+
+/* Set once per render_heatmap() call, read by the legend and label helpers
+ * that do not take the spec: a colour-bar label's line height (a standing
+ * bar's top label rises half of it above the bar, into the title's space);
+ * guide_colourbar(direction="horizontal") on a side legend (right_of/left_of
+ * lays the bar flat, labels beneath, instead of standing it up); and
+ * scale_x_discrete(angle=) for the column names (<0 = on end, the default). */
+static double g_leg_lab_h;
+static int g_cbar_flat;
+static double g_col_angle = -1;
 
 typedef struct {
     const HMObj *o;
@@ -67,6 +82,8 @@ typedef struct {
     int leg_col;                    /* legend: which column of its side's stack */
     int leg_kcols; double leg_cellw; /* flat discrete key: grid columns, cell width pt */
     double leg_colshift;            /* legend: pt its column sits outward of the first */
+    double leg_ovl;                 /* flat side colourbar: pt its first label overhangs
+                                     * the bar's left end (the bar starts that far in) */
     int anchor;                     /* index of the object placed against (-1 = none) */
     HClust *tree; int dir, nleaf;   /* dendrogram */
     int *slot;                      /* dendrogram: data index -> display slot */
@@ -382,10 +399,12 @@ static void cell_label(double v, char *buf, size_t cap) {
 /* What labels= prints in a cell: the category for a discrete fill, the number
  * for a continuous one. A categorical matrix printing its level INDEX -- 0, 1,
  * 2 -- would be a caption for the palette rather than the data. */
-static const char *cell_text(const Matrix *m, double v, char *buf, size_t cap) {
+static const char *cell_text(const Matrix *m, const char *fmt, double v,
+                             char *buf, size_t cap) {
     int k = (int)v;
     if (m->discrete) return k >= 0 && k < m->nlev ? m->levels[k] : "NA";
-    cell_label(v, buf, cap);
+    if (fmt) snprintf(buf, cap, fmt, v);   /* label.format=, checked by the parser */
+    else cell_label(v, buf, cap);
     return buf;
 }
 
@@ -519,7 +538,8 @@ static double legend_block_h(const RObj *r, const RObj *tg, const char *title,
         rows = (rows + r->leg_kcols - 1) / r->leg_kcols;
     double content = r->leg_discrete
         ? rows * LEG_GRID / ch_pt + (rows - 1) * LEG_GAP / ch_pt
-        : CBAR_LEN(1) / ch_pt;
+        : g_cbar_flat ? (CBAR_THICK(0) + TICK_LEN + TXT_GAP + g_leg_lab_h) / ch_pt
+        : (CBAR_LEN(1) + (title ? g_leg_lab_h / 2 : 0)) / ch_pt;
     return content + titleSpace;
 }
 
@@ -649,11 +669,21 @@ static void draw_one_legend(GTable *T, const RObj *r, const RObj *tg,
     } else {                                        /* continuous colorbar */
         double lo, hi; const FillScale *fs;
         legend_scale(tg, spec, dmin, dmax, &lo, &hi, &fs);
-        double barT = vert ? LPTX(CBAR_THICK(1)) : LPTY(CBAR_THICK(0));
-        double barL = vert ? LPTY(CBAR_LEN(1)) : LPTX(CBAR_LEN(0));
+        /* a side legend stands its bar up unless guide_colourbar(direction=
+         * "horizontal") lays it flat under the title, labels beneath */
+        int flat = vert && g_cbar_flat, bvert = vert && !flat;
+        double barT = bvert ? LPTX(CBAR_THICK(1)) : LPTY(CBAR_THICK(0));
+        double barL = bvert ? LPTY(CBAR_LEN(1)) : LPTX(CBAR_LEN(0));
         double bx0, by0;
-        if (vert) {
-            by0 = blockTop - titleSpace - barL;
+        if (flat) {
+            by0 = blockTop - titleSpace - barT;
+            bx0 = pk == PL_RIGHT_OF ? 1 + LPTX(gapx + r->leg_ovl)
+                                    : 0 - LPTX(gapx + r->leg_across - r->leg_ovl);
+        } else if (vert) {
+            /* the top break's label is centred on the bar's end, so half of
+             * it rises above the bar: the title clears that, not the bar */
+            double ovh = title ? LPTY(g_leg_lab_h / 2) : 0;
+            by0 = blockTop - titleSpace - ovh - barL;
             bx0 = pk == PL_RIGHT_OF ? 1 + LPTX(gapx) : 0 - LPTX(gapx) - barT;
         } else {
             double xc = tg->l + tg->w / 2;
@@ -663,10 +693,10 @@ static void draw_one_legend(GTable *T, const RObj *r, const RObj *tg,
                                    : 1 + LPTY(gapx) + hts;
         }
         /* labels sit outward: right of a right-hand bar, above a top one */
-        int dir = pk == PL_RIGHT_OF || pk == PL_TOP_OF ? 1 : -1;
-        cp_colourbar_draw(T, T->nrow - 2, 1, fs, lo, hi, vert, dir, bx0, by0, cw_pt, ch_pt);
+        int dir = flat ? -1 : pk == PL_RIGHT_OF || pk == PL_TOP_OF ? 1 : -1;
+        cp_colourbar_draw(T, T->nrow - 2, 1, fs, lo, hi, bvert, dir, bx0, by0, cw_pt, ch_pt);
         topY = vert ? blockTop : by0 + barT;
-        leftX = bx0;
+        leftX = flat ? 1 + LPTX(gapx) : bx0;
     }
     /* the title starts at the block's left edge; for a left legend that is
      * the measured block width out from the gutter, not the bar, or a title
@@ -674,12 +704,24 @@ static void draw_one_legend(GTable *T, const RObj *r, const RObj *tg,
     if (pk == PL_LEFT_OF) leftX = 0 - LPTX(gapx + r->leg_across);
     if (title) {
         g = gt_add(T, G_TEXT, T->nrow - 2, 1, T->nrow - 2, 1);
-        g->str = title; g->size = SZ_BASE; g->col = C_BLACK;
+        g->str = title; g->size = SZ_LEGEND_TITLE; g->col = C_BLACK;
         g->tx = leftX; g->ty = vert ? topY : topY + LPTY(TXT_GAP);
         g->hj = 0; g->va = vert ? V_TOP : V_BOTTOM;
     }
 #undef LPTX
 #undef LPTY
+}
+
+/* Where an object's title= goes. A vertical band (left_of/right_of) given
+ * neither title.side= nor title.angle= stands it on end below the band, as
+ * ComplexHeatmap names row annotations: above it, two thin bands' titles and
+ * the heatmap's own title all started at the same corner and overprinted. */
+static Side title_side_of(const RObj *r) {
+    const HMObj *o = r->o;
+    if (o->type == HM_ANNOTATION && o->title && !r->ann_horiz && !o->title_side_set
+        && o->title_angle != 90)
+        return SIDE_BOTTOM;
+    return o->title_side;
 }
 
 /* How far this object's row/column names stick out on `side`, in points, or 0
@@ -701,18 +743,18 @@ static double label_band(cairo_t *cr, const RObj *r, Side side) {
                 if (r->o->label_angle == 90) {    /* on end: the longest name */
                     double wmax = 0;
                     for (int k = 0; k < r->ann_f->nlev; k++) {
-                        double tw = text_w(cr, SZ_AXTITLE(SZ_BASE), r->ann_f->levels[k]);
+                        double tw = text_w(cr, ANN_LAB_SZ(r->o), r->ann_f->levels[k]);
                         if (tw > wmax) wmax = tw;
                     }
-                    return ANN_LEAD + TXT_GAP * 0.5 + wmax;
+                    return ANN_LEAD_H(r->o) + TXT_GAP * 0.5 + wmax;
                 }
                 cairo_font_extents_t fe;
-                cairo_set_font_size(cr, SZ_AXTITLE(SZ_BASE));
+                cairo_set_font_size(cr, ANN_LAB_SZ(r->o));
                 cairo_font_extents(cr, &fe);
-                return ANN_LEAD + TXT_GAP * 0.5 + fe.ascent + fe.descent;
+                return ANN_LEAD_H(r->o) + TXT_GAP * 0.5 + fe.ascent + fe.descent;
             }
         }
-        return r->o->title && r->o->title_side == side
+        return r->o->title && title_side_of(r) == side
              ? TXT_GAP + text_w(cr, SZ_AXTITLE(SZ_BASE), r->o->title) : 0;
         /* (title.side="bottom" on a vertical band stands the title on end
          * below it: the same text-width band, on SIDE_BOTTOM) */
@@ -729,13 +771,22 @@ static double label_band(cairo_t *cr, const RObj *r, Side side) {
         double tw = text_w(cr, SZ_TICK, lab[k]);
         if (tw > wmax) wmax = tw;
     }
+    if (!row && g_col_angle >= 0 && g_col_angle < 90) {
+        /* scale_x_discrete(angle=): a name leaning at a reaches w sin a
+         * out plus its line height's cos a share (0 = flat, one line) */
+        cairo_font_extents_t fe;
+        cairo_set_font_size(cr, SZ_TICK);
+        cairo_font_extents(cr, &fe);
+        double a = g_col_angle * M_PI / 180, fh = fe.ascent + fe.descent;
+        return TXT_GAP + wmax * sin(a) + fh * cos(a);
+    }
     return TXT_GAP + wmax;
 }
 
 /* A title sits above its object, so it occupies the same gap that top-facing
  * labels do and has to be reserved the same way. */
 static double title_band(cairo_t *cr, const RObj *r) {
-    if (!r->o->title || r->o->type == HM_LEGEND || r->o->title_side) return 0;
+    if (!r->o->title || r->o->type == HM_LEGEND || title_side_of(r)) return 0;
     if (r->o->title_angle == 90)            /* on end above a vertical band */
         return TXT_GAP + text_w(cr, SZ_AXTITLE(SZ_BASE), r->o->title);
     cairo_font_extents_t fe;
@@ -1424,7 +1475,14 @@ int render_heatmap(const PlotSpec *spec, const char *out,
     cairo_set_font_size(cr, SZ_LEGEND_TEXT); cairo_font_extents(cr, &fe);
     double legH = fe.ascent + fe.descent;        /* a colour-bar label line */
     cairo_set_font_size(cr, SZ_BASE); cairo_font_extents(cr, &fe);
-    double baseH = fe.ascent + fe.descent;       /* legend title line height */
+    double baseH = fe.ascent + fe.descent;       /* axis title line height */
+    /* a legend title follows theme(legend.title=element_text(size=)), as in
+     * plot mode; unset it is base_size */
+    cairo_set_font_size(cr, SZ_LEGEND_TITLE); cairo_font_extents(cr, &fe);
+    double ltH = fe.ascent + fe.descent;         /* legend title line height */
+    g_leg_lab_h = legH;
+    g_cbar_flat = spec->cbar_horiz;
+    g_col_angle = spec->x_angle;
     cairo_set_font_size(cr, SZ_TITLE); cairo_font_extents(cr, &fe);
     double titleh = spec->lab_title ? fe.ascent + fe.descent : 0;
 
@@ -1456,7 +1514,7 @@ int render_heatmap(const PlotSpec *spec, const char *out,
         if (r->o->type != HM_ANNOTATION || !r->o->label_data || r->ann_horiz || !r->ann_f) continue;
         double wmax = 0;
         for (int k = 0; k < r->ann_f->nlev; k++) {
-            double tw = text_w(cr, SZ_AXTITLE(SZ_BASE), r->ann_f->levels[k]);
+            double tw = text_w(cr, ANN_LAB_SZ(r->o), r->ann_f->levels[k]);
             if (tw > wmax) wmax = tw;
         }
         double e = ANN_LEAD + TXT_GAP + wmax;
@@ -1475,7 +1533,7 @@ int render_heatmap(const PlotSpec *spec, const char *out,
         if (r->o->type != HM_LEGEND) continue;
         PlaceKind pk = r->o->place.kind;
         const char *title = legend_title(spec, r, &ro[r->target]);
-        double titleW = title ? text_w(cr, SZ_BASE, title) : 0;
+        double titleW = title ? text_w(cr, SZ_LEGEND_TITLE, title) : 0;
         double across;                       /* extent perpendicular to bar */
         if (r->leg_discrete) {
             const RObj *tg = &ro[r->target];
@@ -1484,10 +1542,15 @@ int render_heatmap(const PlotSpec *spec, const char *out,
             double lo, hi; const FillScale *fs;
             legend_scale(&ro[r->target], spec, dmin, dmax, &lo, &hi, &fs);
             double barW = cp_colourbar_across_pt_fs(cr, fs, lo, hi);
-            across = (pk == PL_BENEATH || pk == PL_TOP_OF)
-                   ? CBAR_THICK(0) + TICK_LEN + TXT_GAP + legH
-                     + (title ? baseH + TXT_GAP : 0)                          /* height */
-                   : fmax(barW, titleW);
+            r->leg_ovl = 0;
+            if (pk == PL_BENEATH || pk == PL_TOP_OF)
+                across = CBAR_THICK(0) + TICK_LEN + TXT_GAP + legH
+                       + (title ? ltH + TXT_GAP : 0);                         /* height */
+            else if (g_cbar_flat) {          /* flat side bar: its length + label overhang */
+                double ovr;
+                cp_colourbar_flat_overhang(cr, fs, lo, hi, &r->leg_ovl, &ovr);
+                across = fmax(r->leg_ovl + CBAR_LEN(0) + ovr, titleW);
+            } else across = fmax(barW, titleW);
         }
         r->leg_across = across;
         if (r->leg_discrete && (pk == PL_BENEATH || pk == PL_TOP_OF))
@@ -1613,7 +1676,7 @@ int render_heatmap(const PlotSpec *spec, const char *out,
          * legend taller than the canvas cannot wrap, so grow the height to
          * hold the tallest. Under aspect= the ratio wins and it only warns. */
         if (h_pt <= 0 && !aspect_locked) {
-            double need = legend_tallest_pt(ro, n, spec, baseH);
+            double need = legend_tallest_pt(ro, n, spec, ltH);
             double xt = spec->lab_x && *spec->lab_x ? baseH + HALF_LINE / 2 : 0;
             double around = marT + titleh + titlegap + marB + xt;
             if (need > 0 && need + around > ah) ah = need + around;
@@ -1674,7 +1737,7 @@ int render_heatmap(const PlotSpec *spec, const char *out,
             const RObj *tg = &ro[r->target];
             int nl = tg->key_f->nlev;
             const char *title = legend_title(spec, r, tg);
-            double th = title ? baseH + TXT_GAP : 0;
+            double th = title ? ltH + TXT_GAP : 0;
             int k = r->o->leg_ncol ? r->o->leg_ncol
                   : r->o->leg_nrow ? (nl + r->o->leg_nrow - 1) / r->o->leg_nrow : 1;
             if (!r->o->leg_ncol && !r->o->leg_nrow
@@ -1709,7 +1772,7 @@ int render_heatmap(const PlotSpec *spec, const char *out,
             r->leg_kcols = k;
             r->leg_cellw = colw + 2 * HALF_LINE;
             double w = k * colw + (k - 1) * 2 * HALF_LINE;
-            double tw = title ? text_w(cr, SZ_BASE, title) : 0;
+            double tw = title ? text_w(cr, SZ_LEGEND_TITLE, title) : 0;
             r->leg_across = fmax(w, tw);
         }
         for (int pass = 0; pass < 2; pass++) {
@@ -1720,7 +1783,7 @@ int render_heatmap(const PlotSpec *spec, const char *out,
                 RObj *r = &ro[i];
                 if (r->o->type != HM_LEGEND || r->o->place.kind != want) continue;
                 const char *title = legend_title(spec, r, &ro[r->target]);
-                double h = legend_block_h(r, &ro[r->target], title, baseH, 1.0);
+                double h = legend_block_h(r, &ro[r->target], title, ltH, 1.0);
                 if (any && colh + INTER + h > avail) { col++; colh = 0; }
                 colh += (colh > 0 ? INTER : 0) + h;
                 if (r->leg_across > colw[col]) colw[col] = r->leg_across;
@@ -1786,7 +1849,7 @@ int render_heatmap(const PlotSpec *spec, const char *out,
                              ncol, gridw, room);
             }
             const char *title = legend_title(spec, r, tg);
-            double hgt = (title ? baseH + TXT_GAP : 0)
+            double hgt = (title ? ltH + TXT_GAP : 0)
                        + rows * LEG_GRID + (rows - 1) * LEG_GAP;
             double shift = pk == PL_BENEATH ? shiftB : shiftT;
             double need = MARGIN + shift + HALF_LINE + hgt;
@@ -2063,7 +2126,7 @@ int render_heatmap(const PlotSpec *spec, const char *out,
                     cy[nrun] = r->b + r->h * (1.0 - (s + e + 1) / 2.0 / r->ann_n);
                     rlev[nrun] = lev; nrun++; s = e + 1;
                 }
-                spread_labels(cy, nrun, PTY(axH * 1.05 * SZ_AXTITLE(SZ_BASE) / SZ_AXIS_TEXT), r->b, r->b + r->h, ty);
+                spread_labels(cy, nrun, PTY(axH * 1.05 * ANN_LAB_SZ(r->o) / SZ_AXIS_TEXT), r->b, r->b + r->h, ty);
                 for (int k = 0; k < nrun; k++) {
                     if (rlev[k] < 0) continue;                    /* NA run */
                     Col c = r->ann_pal[rlev[k]];
@@ -2080,7 +2143,7 @@ int render_heatmap(const PlotSpec *spec, const char *out,
                     g = gt_add(T, G_POLYLINE, CR, CC, CR, CC);
                     g->n = NB; g->px = px; g->py = py; g->col = c; g->lw = lw_pt(0.5);
                     g = gt_add(T, G_TEXT, CR, CC, CR, CC);
-                    g->str = r->ann_f->levels[rlev[k]]; g->size = SZ_AXTITLE(SZ_BASE);
+                    g->str = r->ann_f->levels[rlev[k]]; g->size = ANN_LAB_SZ(r->o);
                     g->col = r->o->has_label_col ? r->o->label_col : c;
                     g->tx = right ? txt_x + PTX(TXT_GAP * 0.5) : txt_x - PTX(TXT_GAP * 0.5);
                     g->ty = ty[k]; g->hj = right ? 0 : 1; g->va = V_INKCENTER;
@@ -2094,7 +2157,7 @@ int render_heatmap(const PlotSpec *spec, const char *out,
             if (r->o->label_data && r->ann_horiz && r->ann_f) {
                 int up = r->o->place.kind != PL_BENEATH;
                 double edge = up ? r->b + r->h : r->b;
-                double txt_y = up ? edge + PTY(ANN_LEAD) : edge - PTY(ANN_LEAD);
+                double txt_y = up ? edge + PTY(ANN_LEAD_H(r->o)) : edge - PTY(ANN_LEAD_H(r->o));
                 double *cx = cp_xmalloc(r->ann_n * sizeof(double));   /* run centre (npc) */
                 double *tw = cp_xmalloc(r->ann_n * sizeof(double));   /* label width (npc) */
                 double *tx = cp_xmalloc(r->ann_n * sizeof(double));   /* spread position */
@@ -2107,26 +2170,44 @@ int render_heatmap(const PlotSpec *spec, const char *out,
                     s = e + 1;
                     if (lev < 0) continue;                        /* NA run: no label */
                     cx[nrun] = r->l + r->w * (s0 + e + 1) / 2.0 / r->ann_n;
-                    tw[nrun] = PTX(text_w(cr, SZ_AXTITLE(SZ_BASE), r->ann_f->levels[lev]));
+                    tw[nrun] = PTX(text_w(cr, ANN_LAB_SZ(r->o), r->ann_f->levels[lev]));
                     rlev[nrun] = lev; nrun++;
                 }
                 /* label.angle=90: each label is one text line wide. When the
                  * lines cannot sit side by side across the band, shrink them
-                 * (down to 4pt) before spreading, so forty narrow runs read
-                 * as forty labels rather than a fan of leaders */
+                 * (down to 4pt, or label.min.size=) before spreading, so forty
+                 * narrow runs read as forty labels rather than a fan of
+                 * leaders. label.size= fixes the size instead: no shrinking,
+                 * the labels spread on their leaders. */
                 int rot = r->o->label_angle == 90;
-                double fs = SZ_AXTITLE(SZ_BASE);
+                double fs0 = ANN_LAB_SZ(r->o), fs = fs0;
+                double pad = rot ? TXT_GAP * 0.25 : TXT_GAP;
                 if (rot && nrun > 0) {
                     cairo_font_extents_t fe;
-                    cairo_set_font_size(cr, fs);
+                    cairo_set_font_size(cr, fs0);
                     cairo_font_extents(cr, &fe);
                     double lh = fe.ascent + fe.descent;
                     double room = r->w * cw_pt / nrun;     /* pt per run, on average */
-                    if (lh + TXT_GAP * 0.25 > room)
-                        fs = fmax(4.0, fs * room / (lh + TXT_GAP * 0.25));
-                    for (int k = 0; k < nrun; k++) tw[k] = PTX(lh * fs / SZ_AXTITLE(SZ_BASE));
+                    if (!(r->o->label_size > 0) && lh + pad > room)
+                        fs = fmax(r->o->label_min_size > 0 ? r->o->label_min_size : 4.0,
+                                  fs0 * room / (lh + pad));
+                    for (int k = 0; k < nrun; k++) tw[k] = PTX(lh * fs / fs0);
                 }
-                spread_labels_w(cx, tw, nrun, PTX(rot ? TXT_GAP * 0.25 : TXT_GAP), 0, 1, tx);
+                /* a fixed or floored size may need more room than the band:
+                 * spread across the whole figure width, leaders fanning out */
+                double slo = 0, shi = 1;
+                if (r->o->label_size > 0 || r->o->label_min_size > 0) {
+                    slo = -PTX(marL + ytitle_w - MARGIN); shi = 1 + PTX(marR - MARGIN);
+                    double need = 0;
+                    for (int k = 0; k < nrun; k++) need += tw[k] + (k ? PTX(pad) : 0);
+                    if (need > shi - slo)
+                        fprintf(stderr, "cinderplot: warning: %s: %d run labels at %.1fpt "
+                                "need %.0fpt and the figure is %.0fpt wide; they overlap "
+                                "-- give a wider --size or a smaller label.size=\n",
+                                r->o->name ? r->o->name : "annotation", nrun, fs,
+                                need * cw_pt, (shi - slo) * cw_pt);
+                }
+                spread_labels_w(cx, tw, nrun, PTX(pad), slo, shi, tx);
                 for (int k = 0; k < nrun; k++) {
                     Col c = r->ann_pal[rlev[k]];
                     const int NB = 16;            /* cubic bezier, vertical tangents */
@@ -2164,21 +2245,21 @@ int render_heatmap(const PlotSpec *spec, const char *out,
         if (!r->o->title || r->o->type == HM_LEGEND) continue;
         g = gt_add(T, G_TEXT, CR, CC, CR, CC);
         g->str = r->o->title; g->size = SZ_BASE; g->col = C_BLACK;
-        if (r->o->title_side == SIDE_BOTTOM || r->o->title_angle == 90) {
+        if (title_side_of(r) == SIDE_BOTTOM || r->o->title_angle == 90) {
             /* on end, reading upward, centred on the thin vertical band: under
              * it its end meets the band's bottom edge, above it its start the
              * top edge (ComplexHeatmap's annotation_name_rot = 90) */
-            int below = r->o->title_side == SIDE_BOTTOM;
+            int below = title_side_of(r) == SIDE_BOTTOM;
             g->size = SZ_AXTITLE(SZ_BASE);
             g->tx = r->l + r->w / 2;
             g->ty = below ? r->b - PTY(TXT_GAP) : r->b + r->h + PTY(TXT_GAP);
             g->hj = below ? 1 : 0; g->va = V_INKCENTER; g->rot = 90;
             continue;
         }
-        if (r->o->title_side) {
+        if (title_side_of(r)) {
             /* beside the band, at the row-name size, so a stack of thin
              * bars stays as compact as wheatmap's label.side="l" */
-            int left = r->o->title_side == SIDE_LEFT;
+            int left = title_side_of(r) == SIDE_LEFT;
             g->size = SZ_AXTITLE(SZ_BASE);
             g->tx = left ? r->l - PTX(TXT_GAP) : r->l + r->w + PTX(TXT_GAP);
             g->ty = r->b + r->h / 2;
@@ -2335,7 +2416,7 @@ int render_heatmap(const PlotSpec *spec, const char *out,
             for (int cc = 0; cc < m->nc; cc++) {
                 double v = m->v[(size_t)r->roword[rr] * m->nc + r->coword[cc]];
                 if (isnan(v)) continue;
-                double tw = text_w(cr, SZ_AXIS_TEXT, cell_text(m, v, buf, sizeof buf));
+                double tw = text_w(cr, SZ_AXIS_TEXT, cell_text(m, r->o->label_fmt, v, buf, sizeof buf));
                 if (tw > maxw) maxw = tw;
             }
         if (maxw <= 0) continue;          /* all-NA matrix */
@@ -2352,7 +2433,7 @@ int render_heatmap(const PlotSpec *spec, const char *out,
             for (int cc = 0; cc < m->nc; cc++) {
                 double v = m->v[(size_t)r->roword[rr] * m->nc + r->coword[cc]];
                 if (isnan(v)) continue;   /* as geom_text() skips NA labels */
-                const char *lab = cell_text(m, v, buf, sizeof buf);
+                const char *lab = cell_text(m, r->o->label_fmt, v, buf, sizeof buf);
                 Col f = hm_cell_col(m, hm_pal, &spec->fill, v, dmin, dmax);
                 double lum = 0.299 * f.r + 0.587 * f.g + 0.114 * f.b;
                 Col dark = {0.1, 0.1, 0.1, 0};
@@ -2468,7 +2549,7 @@ int render_heatmap(const PlotSpec *spec, const char *out,
             for (int j = 0; j < ni; j++) {
                 RObj *r = &ro[idx[j]];
                 const char *title = legend_title(spec, r, &ro[r->target]);
-                heights[j] = legend_block_h(r, &ro[r->target], title, baseH, ch_pt);
+                heights[j] = legend_block_h(r, &ro[r->target], title, ltH, ch_pt);
                 total += heights[j];
             }
             total += (ni - 1) * inter;
@@ -2484,7 +2565,7 @@ int render_heatmap(const PlotSpec *spec, const char *out,
                 RObj *r = &ro[idx[j]];
                 const char *title = legend_title(spec, r, &ro[r->target]);
                 draw_one_legend(T, r, &ro[r->target], spec, dmin, dmax, title,
-                                baseH, cw_pt, ch_pt, top, shift + r->leg_colshift);
+                                ltH, cw_pt, ch_pt, top, shift + r->leg_colshift);
                 top -= heights[j] + inter;
             }
         }
@@ -2496,7 +2577,7 @@ int render_heatmap(const PlotSpec *spec, const char *out,
         if (pk != PL_BENEATH && pk != PL_TOP_OF) continue;
         const char *title = legend_title(spec, r, &ro[r->target]);
         draw_one_legend(T, r, &ro[r->target], spec, dmin, dmax, title,
-                        baseH, cw_pt, ch_pt, 0, pk == PL_BENEATH ? shiftB : shiftT);
+                        ltH, cw_pt, ch_pt, 0, pk == PL_BENEATH ? shiftB : shiftT);
     }
 
     /* ---- row/col name labels (into the reserved margins) ---- */
@@ -2524,7 +2605,27 @@ int render_heatmap(const PlotSpec *spec, const char *out,
                 double adv = text_w(cr, SZ_TICK, s);
                 double xc = r->l + (cc + 0.5) * cw;
                 g = gt_add(T, G_TEXT, CR, CC, CR, CC);
-                g->str = s; g->size = SZ_TICK; g->col = C_BLACK; g->rot90 = 1;
+                g->str = s; g->size = SZ_TICK; g->col = C_BLACK;
+                if (g_col_angle >= 0 && g_col_angle < 90) {
+                    /* scale_x_discrete(angle=): the name leans at the angle
+                     * with its inner end on the column (ggplot2's hjust=1 under
+                     * axis.text.x angle=); 0 lays it flat, centred. The rotated
+                     * text is centred on its line, so the anchor steps out by
+                     * the line's half-height share to keep the gap clear. */
+                    double a = g_col_angle * M_PI / 180;
+                    double dy = PTY(TXT_GAP + tickH / 2 * cos(a));
+                    g->tx = xc; g->rot = g_col_angle;
+                    if (g_col_angle == 0) {
+                        g->hj = 0.5; g->va = bottom ? V_TOP : V_BOTTOM;
+                        g->ty = bottom ? r->b - PTY(TXT_GAP) : r->b + r->h + PTY(TXT_GAP);
+                    } else {
+                        g->hj = bottom ? 1 : 0;
+                        g->ty = bottom ? r->b - dy : r->b + r->h + dy;
+                    }
+                    (void)adv;
+                    continue;
+                }
+                g->rot90 = 1;
                 /* rot90 centres the text on ty; push its centre a half-length
                  * plus the gap past the heatmap edge so it hangs clear */
                 g->tx = xc;

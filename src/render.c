@@ -79,6 +79,20 @@ static double title_h_ml(cairo_t *cr, double size, const char *s) {
     return font_h(cr, size) + n * 0.9 * size;
 }
 
+/* A facet level's display text: "\\n" (two characters -- a TSV cannot carry a
+ * raw newline unquoted) becomes a line break, as "\n" in a ggplot2 strip label
+ * does. The level itself stays untouched, since layer files match panels by
+ * name; the copy lives as long as the grob table, which is not freed either. */
+static const char *strip_text(const char *s) {
+    if (!s || !strstr(s, "\\n")) return s;
+    char *u = cp_xmalloc(strlen(s) + 1), *o = u;
+    for (const char *q = s; *q; q++)
+        if (q[0] == '\\' && q[1] == 'n') { *o++ = '\n'; q++; }
+        else *o++ = *q;
+    *o = 0;
+    return u;
+}
+
 /* estimated multi-column legend width, for the automatic fold */
 static double leg_est_w(cairo_t *cr, char **lv, int k, int nc) {
     int rows = (k + nc - 1) / nc;
@@ -743,7 +757,7 @@ static int relevel_present(Factor *f, int nrow, char *const *want, int nwant,
     int m = 0;
     for (int i = 0; i < nwant; i++)
         for (int l = 0; l < f->nlev; l++)
-            if (!strcmp(want[i], f->levels[l])) { w2[m++] = want[i]; break; }
+            if (level_eq(f->levels[l], want[i])) { w2[m++] = want[i]; break; }
     int rc = m ? factor_relevel(f, nrow, w2, m, what, err) : 0;
     free(w2);
     return rc;
@@ -1309,6 +1323,32 @@ typedef struct {
     int *flev;               /* filled points: the level in the fill= factor */
 } LayerFrame;
 
+/* geom_rect(data=) corner i (0 xmin, 1 xmax, 2 ymin, 3 ymax): the layer
+ * aes() column, else the top-level one (def). A -Inf/Inf constant returns
+ * NULL with *k set; nothing to read returns NULL with *k NaN. */
+static const Column *rect_end(const DataFrame *d2, const Layer *L, int i,
+                              const char *def, double *k) {
+    const char *nm = L->rect_aes[i] ? L->rect_aes[i] : def;
+    *k = NAN;
+    if (!nm) return NULL;
+    if (!strcmp(nm, "-Inf")) { *k = -INFINITY; return NULL; }
+    if (!strcmp(nm, "Inf")) { *k = INFINITY; return NULL; }
+    return df_col(d2, nm);
+}
+#define RECT_V(c, k, r) ((c) ? (c)->num[r] : (k))
+
+/* a discrete axis value's slot position in this panel (level i at i, after
+ * a free scale's per-panel map); NaN for a value with no slot here */
+static double disc_slot(const Factor *f, const int *map, const char *v) {
+    if (!f || !v) return NAN;
+    for (int k = 0; k < f->nlev; k++)
+        if (!strcmp(f->levels[k], v)) {
+            int s = map ? map[k] : k;
+            return s < 0 ? NAN : s + 1;
+        }
+    return NAN;
+}
+
 static int layer_frame_build(LayerFrame *lf, DataFrame *d2, const Layer *L,
                              const char *gname, const PlotSpec *spec,
                              const Factor *ff, const Factor *xf, int disc_x,
@@ -1716,12 +1756,15 @@ int render_plot(const PlotSpec *spec, const DataFrame *df, const char *out,
         }
     }
     /* geom_segment/rect endpoints (xend required, yend defaults to y) */
-    int hasseg = 0, hasrect = 0, rect_top = 0;
+    int hasseg = 0, hasrect = 0, rect_top = 0, rect_x_top = 0;
     for (int i = 0; i < spec->nlayers; i++) {
         if (spec->layers[i].type == GEOM_SEGMENT) hasseg = 1;
         if (spec->layers[i].type == GEOM_RECT) {
             hasrect = 1;
-            if (!spec->layers[i].data) rect_top = 1;   /* full 4-corner rect */
+            /* a layer aes(xmin=, xmax=) names its own ends */
+            if (!spec->layers[i].rect_aes[0]) rect_x_top = 1;
+            if (!spec->layers[i].data && !spec->layers[i].rect_aes[0])
+                rect_top = 1;                          /* full 4-corner rect */
         }
     }
     /* xend/yend may live only in a segment/rect layer's own data= file
@@ -1824,10 +1867,15 @@ int render_plot(const PlotSpec *spec, const DataFrame *df, const char *out,
                  "aes(ymin=, ymax=)");
         return -1;
     }
-    if (xec && xec->type != COL_NUM) {
+    /* on a discrete x, xend may name a level (ggplot2 accepts a discrete
+     * xend): a segment from one category's slot to another's */
+    if (xec && xec->type != COL_NUM && !(disc_x && xec->type == COL_STR)) {
         snprintf(err, CP_ERRLEN, "xend column `%s` must be numeric", spec->xend.col);
         return -1;
     }
+    const Column *xec_lev = NULL;     /* that level column; xec stays numeric */
+    if (xec && xec->type == COL_STR) { xec_lev = xec; xec = NULL; }
+    int xend_warned = 0;
     if (yec && yec->type != COL_NUM) {
         snprintf(err, CP_ERRLEN, "yend column `%s` must be numeric", spec->yend.col);
         return -1;
@@ -1835,7 +1883,7 @@ int render_plot(const PlotSpec *spec, const DataFrame *df, const char *out,
     if (hasseg && (main_ends ? !xec : !spec->xend.col) && !disc_x) {
         snprintf(err, CP_ERRLEN, "geom_segment() needs aes(xend=...)"); return -1;
     }
-    if (hasrect && (main_ends ? !xec : !spec->xend.col)) {
+    if (rect_x_top && (main_ends ? !xec : !spec->xend.col)) {
         snprintf(err, CP_ERRLEN, "geom_rect() needs aes(xmin, xmax)"); return -1;
     }
     if (rect_top && !yec) {
@@ -2636,33 +2684,43 @@ int render_plot(const PlotSpec *spec, const DataFrame *df, const char *out,
         if (!layer_df[li] && !(layer_df[li] = df_read_csv(L->data, err)))
             return -1;
         DataFrame *d2 = layer_df[li];
-        const Column *c_x = df_col(d2, spec->x.col);
-        const Column *c_xe = spec->xend.col ? df_col(d2, spec->xend.col) : NULL;
-        const Column *c_y = spec->y.col ? df_col(d2, spec->y.col) : NULL;
-        const Column *c_ye = spec->yend.col ? df_col(d2, spec->yend.col) : NULL;
-        if (!c_x || !c_xe || !c_y || !c_ye
-            || c_x->type != COL_NUM || c_xe->type != COL_NUM
-            || c_y->type != COL_NUM || c_ye->type != COL_NUM) continue;
+        /* the corners as the draw reads them; a -Inf/Inf end is the panel
+         * edge and trains nothing, and a discrete axis's slot positions
+         * do not train the (absent) continuous range */
+        double kk[4];
+        const Column *ce[4];
+        const char *defs[4] = { spec->x.col, spec->xend.col, spec->y.col, spec->yend.col };
+        int ok = 1;
+        for (int q = 0; q < 4; q++) {
+            ce[q] = rect_end(d2, L, q, defs[q], &kk[q]);
+            if (ce[q] ? ce[q]->type != COL_NUM : isnan(kk[q])) ok = 0;
+        }
+        if (!ok) continue;
         if (!layer_pan_done[li]) {
             layer_pan[li] = layer_panel_idx(d2, spec, ff);
             layer_pan_done[li] = 1;
         }
         for (int r2 = 0; r2 < d2->nrow; r2++) {
-            if (isnan(c_x->num[r2]) || isnan(c_xe->num[r2])
-                || isnan(c_y->num[r2]) || isnan(c_ye->num[r2])) continue;
-            double ta = cp_logt(spec->log_x, c_x->num[r2]);
-            double tb = cp_logt(spec->log_x, c_xe->num[r2]);
-            double ua = TY(c_y->num[r2]), ub = TY(c_ye->num[r2]);
-            if (!isfinite(ta) || !isfinite(tb) || !isfinite(ua) || !isfinite(ub)) {
-                d_ref++; continue;
-            }
-            if (fmin(ta, tb) < lxmin) lxmin = fmin(ta, tb);
-            if (fmax(ta, tb) > lxmax) lxmax = fmax(ta, tb);
-            if (fmin(ua, ub) < lymin) lymin = fmin(ua, ub);
-            if (fmax(ua, ub) > lymax) lymax = fmax(ua, ub);
+            double v[4];
+            int bad = 0;
+            for (int q = 0; q < 4; q++)
+                if (isnan(v[q] = RECT_V(ce[q], kk[q], r2))) bad = 1;
+            if (bad) continue;
             int q = layer_pan[li] ? layer_pan[li][r2] : -1;
-            FOLD_X(q, ta); FOLD_X(q, tb);
-            FOLD_Y(q, ua); FOLD_Y(q, ub);
+            for (int e = 0; e < 4; e++) {
+                if (isinf(v[e]) || (e < 2 ? disc_x : disc_y)) continue;
+                double t = e < 2 ? cp_logt(spec->log_x, v[e]) : TY(v[e]);
+                if (!isfinite(t)) { d_ref++; continue; }
+                if (e < 2) {
+                    if (t < lxmin) lxmin = t;
+                    if (t > lxmax) lxmax = t;
+                    FOLD_X(q, t);
+                } else {
+                    if (t < lymin) lymin = t;
+                    if (t > lymax) lymax = t;
+                    FOLD_Y(q, t);
+                }
+            }
         }
     }
     /* A segment layer file trains the axes too, as ggplot2's does: a mean
@@ -2679,9 +2737,10 @@ int render_plot(const PlotSpec *spec, const DataFrame *df, const char *out,
         const Column *c_xe = spec->xend.col ? df_col(d2, spec->xend.col) : NULL;
         const Column *c_y = df_col(d2, L->ycol ? L->ycol : spec->y.col);
         const Column *c_ye = spec->yend.col ? df_col(d2, spec->yend.col) : NULL;
-        if (!c_x || !c_y || c_x->type != COL_NUM || c_y->type != COL_NUM)
+        if (!c_x || !c_y || (c_x->type != COL_NUM && !disc_x) || c_y->type != COL_NUM)
             continue;                     /* the draw reports what is missing */
         if (c_xe && c_xe->type != COL_NUM) c_xe = NULL;
+        if (c_x->type != COL_NUM) c_x = NULL;   /* a level: no x range to train */
         if (c_ye && c_ye->type != COL_NUM) c_ye = NULL;
         if (!layer_pan_done[li]) {
             layer_pan[li] = layer_panel_idx(d2, spec, ff);
@@ -2690,7 +2749,8 @@ int render_plot(const PlotSpec *spec, const DataFrame *df, const char *out,
         for (int r2 = 0; r2 < d2->nrow; r2++) {
             int q = layer_pan[li] ? layer_pan[li][r2] : -1;
             double ys[2] = { c_y->num[r2], c_ye ? c_ye->num[r2] : c_y->num[r2] };
-            double xs[2] = { c_x->num[r2], c_xe ? c_xe->num[r2] : c_x->num[r2] };
+            double xs[2] = { c_x ? c_x->num[r2] : NAN,
+                             c_xe ? c_xe->num[r2] : c_x ? c_x->num[r2] : NAN };
             for (int k = 0; k < 2; k++) {
                 if (isnan(ys[k])) continue;
                 double u = TY(ys[k]);
@@ -3791,7 +3851,18 @@ int render_plot(const PlotSpec *spec, const DataFrame *df, const char *out,
                   : spec->strip_x_sz < 0 ? -spec->strip_x_sz * SZ_BASE : SZ_AXIS_TEXT;
     double sty_sz = spec->strip_y_sz > 0 ? spec->strip_y_sz
                   : spec->strip_y_sz < 0 ? -spec->strip_y_sz * SZ_BASE : SZ_AXIS_TEXT;
-    double striph = ff ? font_h(cr, stx_sz) + 2 * STRIP_PAD : 0;
+    /* as tall as the tallest label: a "\\n" in a level stacks its lines */
+    double striph = 0;
+    if (ff) {
+        const Factor *sf = grid ? colf : ff;
+        striph = font_h(cr, stx_sz);
+        for (int k = 0; sf && k < sf->nlev; k++) {
+            const char *st = strip_text(sf->levels[k]);
+            striph = fmax(striph, title_h_ml(cr, stx_sz, st));
+            if (st != sf->levels[k]) free((char *)st);
+        }
+        striph += 2 * STRIP_PAD;
+    }
     /* facet_wrap strips every panel row. facet_grid instead puts ONE row of
      * column strips along the top and a column of rotated row strips down the
      * right, ggplot2-style, so an 8-panel grid spends one strip's height
@@ -4829,7 +4900,7 @@ int render_plot(const PlotSpec *spec, const DataFrame *df, const char *out,
                 g->col = th->strip_bg;
             }
             g = gt_add(T, G_TEXT, SR(0), PC(c), SR(0), PC(c));
-            g->str = colf->levels[c]; g->size = stx_sz; g->bold = spec->strip_bold;
+            g->str = strip_text(colf->levels[c]); g->size = stx_sz; g->bold = spec->strip_bold;
             g->col = spec->has_strip_col ? spec->strip_col : th->strip_text;
             g->tx = strip_hj; g->hj = spec->has_strip_hjust ? spec->strip_hjust : 0.5; g->ty = 0.5; g->va = V_INKCENTER;
         }
@@ -4903,7 +4974,7 @@ int render_plot(const PlotSpec *spec, const DataFrame *df, const char *out,
         if (ff && !grid) {
             if (th->strip_bg_on) { g = gt_add(T, G_RECT, SR(pr), C, SR(pr), C); g->col = th->strip_bg; }
             g = gt_add(T, G_TEXT, SR(pr), C, SR(pr), C);
-            g->str = ff->levels[p]; g->size = stx_sz; g->bold = spec->strip_bold;
+            g->str = strip_text(ff->levels[p]); g->size = stx_sz; g->bold = spec->strip_bold;
             g->col = spec->has_strip_col ? spec->strip_col : th->strip_text;
             g->tx = strip_hj; g->hj = spec->has_strip_hjust ? spec->strip_hjust : 0.5; g->ty = 0.5; g->va = V_INKCENTER;
         }
@@ -5924,7 +5995,7 @@ int render_plot(const PlotSpec *spec, const DataFrame *df, const char *out,
                             g->y0 = g->y1 = e2 ? yhi : ylo;
                         }
                     }
-                    continue;
+                    goto layer_done;
                 }
                 for (int r = 0; r < df->nrow; r++) {
                     if (!use[r] || (ff && ff->idx[r] != p)) continue;
@@ -6027,7 +6098,12 @@ int render_plot(const PlotSpec *spec, const DataFrame *df, const char *out,
                     if (lpan && lpan[r2] != p) continue;
                     double off = genome_x ? genome_off(gs, c_chr->str[r2]) : 0;
                     if (genome_x && off < 0) continue;
-                    if (isnan(c_x->num[r2]) || isnan(c_y->num[r2])) continue;
+                    /* on a discrete x, x/xend may be levels: their slots */
+                    double sx = c_x->type == COL_STR ? disc_slot(disc_x ? xf : NULL, xmap, c_x->str[r2])
+                              : c_x->num[r2];
+                    double sxe = !c_xe ? sx : c_xe->type == COL_STR
+                               ? disc_slot(disc_x ? xf : NULL, xmap, c_xe->str[r2]) : c_xe->num[r2];
+                    if (isnan(sx) || isnan(sxe) || isnan(c_y->num[r2])) continue;
                     Col scol = lcol;
                     if (c_scol) {
                         if (cont_col) {
@@ -6052,10 +6128,8 @@ int render_plot(const PlotSpec *spec, const DataFrame *df, const char *out,
                     SET_ARROW(g, L);
                     /* through the log transform like geom_rect(data=); a
                      * 10..100 segment used to land off a log10 panel */
-                    g->x0 = NPCX(genome_x ? off + c_x->num[r2]
-                                 : cp_logt(spec->log_x, c_x->num[r2]));
-                    g->x1 = NPCX(genome_x ? off + (c_xe ? c_xe->num[r2] : c_x->num[r2])
-                                 : cp_logt(spec->log_x, c_xe ? c_xe->num[r2] : c_x->num[r2]));
+                    g->x0 = NPCX(genome_x ? off + sx : cp_logt(spec->log_x, sx));
+                    g->x1 = NPCX(genome_x ? off + sxe : cp_logt(spec->log_x, sxe));
                     g->y0 = NPCY(TY(c_y->num[r2]));
                     /* with yend resolvable in the file the segment is
                      * vertical/diagonal; the horizontal CBS default stays */
@@ -6076,7 +6150,19 @@ int render_plot(const PlotSpec *spec, const DataFrame *df, const char *out,
                 const Column *syc = layer_yc[li] ? layer_yc[li] : yc;
                 for (int r = 0; r < df->nrow; r++) {
                     if (!use[r] || (ff && ff->idx[r] != p)) continue;
-                    if (xec && isnan(xec->num[r])) continue;
+                    double sxe = xec_lev ? disc_slot(xf, xmap, xec_lev->str[r])
+                               : xec ? xec->num[r] : NAN;
+                    if ((xec || xec_lev) && isnan(sxe)) {
+                        if (xec_lev && xec_lev->str[r] && *xec_lev->str[r]
+                            && strcmp(xec_lev->str[r], "NA") && !xend_warned) {
+                            fprintf(stderr, "cinderplot: warning: geom_segment: xend "
+                                    "\"%s\" is not a level of x `%s`; a discrete xend "
+                                    "names one of x's categories (segment dropped)\n",
+                                    xec_lev->str[r], spec->x.col);
+                            xend_warned = 1;
+                        }
+                        continue;
+                    }
                     if (isnan(syc->num[r])) continue;
                     g = gt_add(T, G_LINE, R, C, R, C);
                     g->col = spec->layers[li].has_color ? spec->layers[li].color
@@ -6084,8 +6170,8 @@ int render_plot(const PlotSpec *spec, const DataFrame *df, const char *out,
                     g->lw = LAYER_LW(&spec->layers[li], 0.5); g->clip = 1;
                     SET_ARROW(g, &spec->layers[li]);
                     g->x0 = NPCX(TXR(r));
-                    g->x1 = NPCX(xec ? (genome_x ? GX(r, xec->num[r])
-                                      : cp_logt(spec->log_x, xec->num[r]))
+                    g->x1 = NPCX(xec || xec_lev ? (genome_x ? GX(r, sxe)
+                                      : cp_logt(spec->log_x, sxe))
                                      : TXR(r));
                     g->y0 = NPCY(TY(syc->num[r]));
                     g->y1 = NPCY(yec ? TY(yec->num[r]) : TY(yc->num[r]));
@@ -6198,17 +6284,31 @@ int render_plot(const PlotSpec *spec, const DataFrame *df, const char *out,
                 }
                 const int *lpan = layer_pan[li];
                 const Column *c_chr = genome_x ? df_col(d2, spec->chrom.col) : NULL;
-                const Column *c_x = df_col(d2, spec->x.col);
-                const Column *c_xe = spec->xend.col ? df_col(d2, spec->xend.col) : NULL;
-                if (!c_x || !c_xe || (genome_x && !c_chr)) {
+                double kx, kxe, ky, kye;
+                const Column *c_x = rect_end(d2, L, 0, spec->x.col, &kx);
+                const Column *c_xe = rect_end(d2, L, 1, spec->xend.col, &kxe);
+                if ((!c_x && isnan(kx)) || (!c_xe && isnan(kxe)) || (genome_x && !c_chr)) {
                     snprintf(err, CP_ERRLEN, "geom_rect(data=%s): needs chrom/xmin/xmax columns", L->data);
                     return -1;
                 }
-                const Column *c_y = spec->y.col ? df_col(d2, spec->y.col) : NULL;
-                const Column *c_ye = spec->yend.col ? df_col(d2, spec->yend.col) : NULL;
+                if ((c_x && c_x->type != COL_NUM) || (c_xe && c_xe->type != COL_NUM)) {
+                    snprintf(err, CP_ERRLEN, "geom_rect(data=%s): the x ends must be "
+                             "numeric (on a discrete axis, slot positions: level i "
+                             "at i, e.g. i-0.5 to i+0.5 for its row band)", L->data);
+                    return -1;
+                }
+                const Column *c_y = rect_end(d2, L, 2, spec->y.col, &ky);
+                const Column *c_ye = rect_end(d2, L, 3, spec->yend.col, &kye);
+                if (L->rect_aes[2] && ((c_y && c_y->type != COL_NUM) || (!c_y && isnan(ky))
+                                       || (c_ye && c_ye->type != COL_NUM) || (!c_ye && isnan(kye)))) {
+                    snprintf(err, CP_ERRLEN, "geom_rect(data=%s, aes(ymin=%s, ymax=%s)): "
+                             "needs numeric columns (or -Inf/Inf)", L->data,
+                             L->rect_aes[2], L->rect_aes[3]);
+                    return -1;
+                }
                 if (c_y && c_y->type != COL_NUM) c_y = NULL;
                 if (c_ye && c_ye->type != COL_NUM) c_ye = NULL;
-                int corner4 = c_y && c_ye;
+                int corner4 = (c_y || !isnan(ky)) && (c_ye || !isnan(kye));
                 /* colour: the layer's own colour= wins; else a mapped
                  * colour/fill aes reads THIS file's column through the same
                  * scale and domain as the main data, so the one legend stays
@@ -6240,7 +6340,8 @@ int render_plot(const PlotSpec *spec, const DataFrame *df, const char *out,
                 for (int r2 = 0; r2 < d2->nrow; r2++) {
                     if (lpan && lpan[r2] != p) continue;
                     double off = genome_x ? genome_off(gs, c_chr->str[r2]) : 0;
-                    if ((genome_x && off < 0) || isnan(c_x->num[r2]) || isnan(c_xe->num[r2])) continue;
+                    double vx = RECT_V(c_x, kx, r2), vxe = RECT_V(c_xe, kxe, r2);
+                    if ((genome_x && off < 0) || isnan(vx) || isnan(vxe)) continue;
                     Col col = fixed;
                     if (c_col) {
                         if (cont_col) {
@@ -6260,17 +6361,21 @@ int render_plot(const PlotSpec *spec, const DataFrame *df, const char *out,
                             col = pal[lev];
                         }
                     }
-                    if (corner4 && (isnan(c_y->num[r2]) || isnan(c_ye->num[r2])))
+                    double vy = corner4 ? RECT_V(c_y, ky, r2) : 0;
+                    double vye = corner4 ? RECT_V(c_ye, kye, r2) : 0;
+                    if (corner4 && (isnan(vy) || isnan(vye)))
                         continue;
                     g = gt_add(T, G_RECT, R, C, R, C);
                     g->col = col; g->sub = 1; g->clip = 1;
-                    double ax = genome_x ? off + c_x->num[r2]
-                              : cp_logt(spec->log_x, c_x->num[r2]);
-                    double bx = genome_x ? off + c_xe->num[r2]
-                              : cp_logt(spec->log_x, c_xe->num[r2]);
-                    g->x0 = NPCX(fmin(ax, bx)); g->x1 = NPCX(fmax(ax, bx));
+                    /* -Inf/Inf: the panel edge, as in ggplot2 */
+                    double ax = isinf(vx) ? NPCX(vx < 0 ? x0 : x1)
+                              : NPCX(genome_x ? off + vx : cp_logt(spec->log_x, vx));
+                    double bx = isinf(vxe) ? NPCX(vxe < 0 ? x0 : x1)
+                              : NPCX(genome_x ? off + vxe : cp_logt(spec->log_x, vxe));
+                    g->x0 = fmin(ax, bx); g->x1 = fmax(ax, bx);
                     if (corner4) {
-                        double ay = NPCY(TY(c_y->num[r2])), by = NPCY(TY(c_ye->num[r2]));
+                        double ay = isinf(vy) ? NPCY(vy < 0 ? y0 : y1) : NPCY(TY(vy));
+                        double by = isinf(vye) ? NPCY(vye < 0 ? y0 : y1) : NPCY(TY(vye));
                         g->y0 = fmin(ay, by); g->y1 = fmax(ay, by);
                     } else {
                         g->y0 = 0; g->y1 = 1;    /* full panel height */
@@ -6279,6 +6384,11 @@ int render_plot(const PlotSpec *spec, const DataFrame *df, const char *out,
             } else if (gt == GEOM_RECT) {
                 /* filled rectangle per row: (xmin,ymin) .. (xmax,ymax); a
                  * layer fill= overrides a mapped one, as geom_point's does */
+                if (spec->layers[li].rect_aes[0] || spec->layers[li].rect_aes[2]) {
+                    snprintf(err, CP_ERRLEN, "geom_rect(aes(xmin=, ...)) reads its own "
+                             "file: give it data=\"bands.tsv\"");
+                    return -1;
+                }
                 Col fixed = spec->layers[li].has_color ? spec->layers[li].color : C_BAR;
                 for (int r = 0; r < df->nrow; r++) {
                     if (!use[r] || (ff && ff->idx[r] != p)) continue;
@@ -6506,10 +6616,30 @@ int render_plot(const PlotSpec *spec, const DataFrame *df, const char *out,
                          * otherwise a volcano labelling its top 8 of 230 hits gets
                          * ~220 leader lines radiating to empty strings. */
                         if (!s || !*s || !strcmp(s, "NA")) continue;
+                        /* a "\\n" in the cell (two characters: a TSV cannot
+                         * carry a raw newline unquoted) breaks the line, as
+                         * "\n" in an R label string does in ggplot2 */
+                        if (strstr(s, "\\n")) {
+                            char *u = cp_xmalloc(strlen(s) + 1), *o = u;
+                            for (const char *q = s; *q; q++)
+                                if (q[0] == '\\' && q[1] == 'n') { *o++ = '\n'; q++; }
+                                else *o++ = *q;
+                            *o = 0; s = u;
+                        }
+                        int nlines = 1; double lw_max = 0;
+                        for (const char *a2 = s; ; ) {   /* widest line, line count */
+                            const char *b2 = strchr(a2, '\n');
+                            char *ln = b2 ? strndup(a2, (size_t)(b2 - a2)) : (char *)a2;
+                            double w = text_w(cr, fs, ln);
+                            if (w > lw_max) lw_max = w;
+                            if (b2) free(ln);
+                            if (!b2) break;
+                            nlines++; a2 = b2 + 1;
+                        }
                         double axp = NPCX(TXF(r)) * panelw_pt, ayp = NPCY(TYF(r)) * panelh_pt;
                         px[m] = axp; py[m] = ayp;
-                        rl[m].hw = text_w(cr, fs, s) / 2 + bpad;
-                        rl[m].hh = font_h(cr, fs) / 2 + bpad;
+                        rl[m].hw = lw_max / 2 + bpad;
+                        rl[m].hh = (font_h(cr, fs) + (nlines - 1) * 0.9 * fs) / 2 + bpad;
                         double rdx = L->n_nudge_xv && x1 > x0
                                    ? (spec->rev_x ? -1 : 1) * L->nudge_xv[r] / (x1 - x0) : ndx;
                         double rdy = L->n_nudge_yv && y1 > y0
@@ -6571,6 +6701,7 @@ int render_plot(const PlotSpec *spec, const DataFrame *df, const char *out,
                         g->tx = panelw_pt > 0 ? rl[i].cx / panelw_pt : NPCX(0);
                         g->ty = panelh_pt > 0 ? rl[i].cy / panelh_pt : NPCY(0);
                         g->hj = L->has_txt_hjust ? L->txt_hjust : 0.5;
+                        g->svg_anchor = 1;
                         g->va = V_INKCENTER;
                         g->rot = L->txt_angle;        /* 0 = the usual path */
                         if (gt == GEOM_LABEL) {
@@ -6638,6 +6769,7 @@ int render_plot(const PlotSpec *spec, const DataFrame *df, const char *out,
                 g->col = an->has_color ? an->color : C_BLACK;
                 g->tx = ax; g->ty = ay;
                 g->hj = an->has_hjust ? an->hjust : 0.5;
+                g->svg_anchor = 1;
                 g->rot = an->angle;                   /* 0 = the usual path */
                 g->va = !an->has_vjust ? V_INKCENTER
                       : an->vjust == 0 ? V_BOTTOM     /* text sits above y */

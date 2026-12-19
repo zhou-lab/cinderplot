@@ -2,7 +2,7 @@
 #ifndef CINDERPLOT_H
 #define CINDERPLOT_H
 
-#define CINDERPLOT_VERSION "0.30.2"
+#define CINDERPLOT_VERSION "0.31.0"
 
 /* Size of the caller-supplied error buffer passed to every *_read / render /
  * dsl_parse entry point (see main.c: char err[CP_ERRLEN]). All error
@@ -263,6 +263,7 @@ Factor *factor_make(const DataFrame *df, const Column *c);
  * `want` must be a complete permutation of the levels present in the data, so
  * levels= can only reorder — never silently drop rows; `what` names the
  * aesthetic in the error message. Returns 0, or -1 with `err` filled. */
+int level_eq(const char *data, const char *want);
 int factor_relevel(Factor *f, int nrow, char *const *want, int nwant,
                    const char *what, char *err);
 /* scale_*_discrete(limits=): the levels become exactly `want`, in order.
@@ -296,6 +297,10 @@ typedef struct {
     VAlign va; int rot90;
     int bold;                                  /* G_TEXT: bold face */
     int text_box; Col box_fill, box_line;      /* G_TEXT: bg box (geom_label) */
+    int svg_anchor;                            /* G_TEXT: under --editable-svg write
+                                                * hjust 0.5/1 as text-anchor, so the
+                                                * viewer aligns the label with its
+                                                * own font (data labels only) */
     int n;                                     /* points / axis breaks */
     const double *px, *py; const Col *pcol; double radius;
     const Col *pfill; double stroke_lw;        /* G_POINTS: filled glyph body + outline width */
@@ -423,6 +428,11 @@ typedef struct {
                           * aes(xmin=, xmax=)): the layer's own range columns
                           * (NULL = the top-level ymin=/ymax=) */
     int eb_horiz;        /* a horizontal bar: xmin..xmax at y, caps vertical */
+    char *rect_aes[4];   /* geom_rect(data=, aes(xmin=, xmax=, ymin=, ymax=)):
+                          * the layer file's own corner columns, or the
+                          * constants "-Inf"/"Inf" (the panel edge); NULL = the
+                          * top-level x/xend/y/yend. A number on a discrete axis
+                          * is a slot position, level i at i, per panel. */
     double eb_width;     /* geom_errorbar(width=): cap width in x-axis units
                           * (transformed space; 0 = the 0.25 default) */
     int hex;             /* geom_hex(stat="identity"): a GEOM_TILE layer drawn as
@@ -515,6 +525,11 @@ typedef struct {
     Col *values; char **value_names; int nvalues;
     char *values_file;             /* values="colours.tsv": (level, colour) rows, no cap */
     double label_angle;            /* labels=data on a horizontal band: 0 or 90 */
+    char *label_fmt;               /* heatmap(labels=on, label.format="%.2f"): one
+                                    * printf conversion for a double (NULL = 3 sig.) */
+    double label_size;             /* labels=data: fixed text size, pt (0 = row-name size,
+                                    * shrunk to fit a rotated row of runs) */
+    double label_min_size;         /* labels=data: the shrink's floor, pt (0 = 4) */
     Col label_col; int has_label_col;  /* labels=data text colour (default: the level's) */
     double lim_lo, lim_hi; int has_limits;  /* annotation(limits=c(lo,hi)): a numeric
                                     * band's ramp domain, squished like
@@ -529,6 +544,8 @@ typedef struct {
     int gr_axis_y, gr_side;        /* grammar annotation(axis="y"[, side="right"]): a band
                                     * keyed by the discrete y, left (1) or right (2) of
                                     * the panels; gr_side 0 = the default for the axis */
+    int title_side_set;            /* annotation: title.side= was given (top is SIDE_NONE,
+                                    * so the value alone cannot say) */
     Side title_side;               /* annotation: where title= sits -- SIDE_NONE =
                                     * above (the default), or SIDE_LEFT/RIGHT of a
                                     * horizontal band, wheatmap's label.side */
@@ -590,6 +607,11 @@ typedef struct {
      * clustering), one outline round the block */
     char **rows, **cols; int nrows, ncols;
     double lw;                     /* linewidth= (ggplot units); 0 = the 1 default */
+    /* track form only: inset= pulls each box edge in by that many pt, so
+     * boxes on adjacent rows stay two lines; halo= strokes white under the
+     * box so a blue box reads on blue cells; key= names the box's entry in
+     * the box key (the file form reads a `key` column instead) */
+    double inset; int halo; char *key;
 } CellHighlight;
 #define MAX_HIGHLIGHTS 64
 
@@ -879,6 +901,8 @@ typedef struct {
     /* geom_cladelab(data=, label=[, sublabel=][, fill=]): a filled box at the
      * clade's outer edge, a title line and an optional smaller second line */
     char *tree_cl_data, *tree_cl_label, *tree_cl_sublabel, *tree_cl_fill;
+    double tree_cl_size;                          /* geom_cladelab(size=): title pt;
+                                                   * 0 = axis-text size */
     int tree_hide_branches;                       /* geom_tree(colour=NA) */
     double tree_pt_size;                          /* geom_tippoint/nodepoint(size=) */
     double tree_lw;                               /* geom_tree(linewidth=): branch stroke,
@@ -997,6 +1021,8 @@ typedef struct {
     char *region;                   /* chr:start-end */
     char *regions_path;             /* regions(): BED of windows laid side by side
                                      * on one broken axis, gaps between them */
+    int regions_ncol, regions_nrow; /* regions(ncol=|nrow=): wrap the windows into
+                                     * rows, each repeating the whole track stack */
 } PlotSpec;
 
 int dsl_parse(const char *src, PlotSpec *spec, char *err);  /* 0 = ok */
@@ -1070,6 +1096,8 @@ void cp_key_draw(GTable *T, int r, int c, char *const *labels, const Col *pal,
 void cp_key_draw_grid(GTable *T, int r, int c, char *const *labels, const Col *pal,
                       int nlev, int ncol, double cellw_pt, double sx, double top,
                       double cw_pt, double ch_pt, int byrow);
+void cp_colourbar_flat_overhang(cairo_t *cr, const FillScale *fs, double lo, double hi,
+                                double *ovl, double *ovr);
 void cp_colourbar_draw(GTable *T, int r, int c, const FillScale *fs,
                        double lo, double hi, int vert, int dir,
                        double bx0, double by0, double cw_pt, double ch_pt);

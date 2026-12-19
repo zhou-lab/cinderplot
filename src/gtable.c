@@ -53,8 +53,14 @@ static void svg_note_image(cairo_t *cr, int nearest) {
     }
     svg_imgs[nsvg_imgs++] = (unsigned char)nearest;
 }
-typedef struct { double x, y, size, m[6]; int has_m, bold; Col col; char *str; } SvgTxt;
+typedef struct { double x, y, size, m[6], hj, adv; int has_m, bold; Col col; char *str; } SvgTxt;
 static int g_txt_bold;   /* the G_TEXT being shown is bold (venn set titles) */
+/* the G_TEXT being shown wants its hjust written as text-anchor (a geom_text
+ * label): 0.5 or 1, else 0. The x a <text> carries is the start cairo's
+ * metrics give; a viewer that sets the label in another font (a narrower
+ * Arial stand-in) then ends a right-aligned label short of its anchor. With
+ * text-anchor the viewer aligns it with its own font. */
+static double g_txt_hj;
 static SvgTxt *svgt; static int nsvgt, csvgt;
 void cp_set_svg_text(int on) { svg_text_on = on; }
 
@@ -100,6 +106,12 @@ static int svg_show(cairo_t *cr, double x, double y, double size, const char *s)
     for (int i = 0; i < 6; i++) t->m[i] = fabs(mm[i]) < 1e-12 ? 0 : mm[i];
     t->col.r = r; t->col.g = gg; t->col.b = b; t->col.t = 0;
     t->bold = g_txt_bold;
+    t->hj = g_txt_hj; t->adv = 0;
+    if (t->hj > 0) {
+        cairo_text_extents_t ae;
+        cairo_text_extents(cr, s, &ae);
+        t->adv = ae.x_advance;
+    }
     t->str = cp_xstrdup(s);
     return 1;
 }
@@ -164,12 +176,16 @@ static int svg_inject_text(const char *out) {
     extern const char *cp_font_family;
     for (int i = 0; i < nsvgt; i++) {
         SvgTxt *t = &svgt[i];
+        /* the anchor point itself (start + hjust x advance) with
+         * text-anchor, so the alignment survives the viewer's font */
+        const char *anc = t->hj == 1 ? "end" : t->hj == 0.5 ? "middle" : NULL;
         fprintf(f, "<text x=\"%.2f\" y=\"%.2f\" font-family=\"%s\" "
                 "font-size=\"%.2f\" fill=\"#%02x%02x%02x\"",
-                t->x, t->y, cp_font_family, t->size,
+                anc ? t->x + t->hj * t->adv : t->x, t->y, cp_font_family, t->size,
                 (int)(t->col.r * 255 + 0.5), (int)(t->col.g * 255 + 0.5),
                 (int)(t->col.b * 255 + 0.5));
         if (t->bold) fputs(" font-weight=\"bold\"", f);
+        if (anc) fprintf(f, " text-anchor=\"%s\"", anc);
         if (t->has_m)
             fprintf(f, " transform=\"matrix(%g %g %g %g %g %g)\"",
                     t->m[0], t->m[1], t->m[2], t->m[3], t->m[4], t->m[5]);
@@ -929,6 +945,8 @@ static void render_range(GTable *t, cairo_t *cr, int from, int to, int in_run) {
                 cairo_select_font_face(cr, cp_font_family, CAIRO_FONT_SLANT_NORMAL,
                                        CAIRO_FONT_WEIGHT_BOLD);
             g_txt_bold = g->bold;
+            g_txt_hj = g->svg_anchor && !g->rot90 && !g->text_box
+                     && (g->hj == 0.5 || g->hj == 1) ? g->hj : 0;
             cairo_set_font_size(cr, g->size);
             cairo_text_extents(cr, g->str, &e);
             cairo_font_extents(cr, &fe);
@@ -962,7 +980,7 @@ static void render_range(GTable *t, cairo_t *cr, int from, int to, int in_run) {
                 if (g->bold)
                     cairo_select_font_face(cr, cp_font_family, CAIRO_FONT_SLANT_NORMAL,
                                            CAIRO_FONT_WEIGHT_NORMAL);
-                g_txt_bold = 0;
+                g_txt_bold = 0; g_txt_hj = 0;
                 break;
             }
             if (g->rot != 0) {
@@ -1004,7 +1022,7 @@ static void render_range(GTable *t, cairo_t *cr, int from, int to, int in_run) {
             if (g->bold)
                 cairo_select_font_face(cr, cp_font_family, CAIRO_FONT_SLANT_NORMAL,
                                        CAIRO_FONT_WEIGHT_NORMAL);
-            g_txt_bold = 0;
+            g_txt_bold = 0; g_txt_hj = 0;
             break;
         }
         case G_AXIS_X: {

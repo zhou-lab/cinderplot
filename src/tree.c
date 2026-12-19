@@ -604,6 +604,10 @@ static void emit(GTable *T, int R, int C, const TNode *t, const PlotSpec *spec,
         const Join *j = tn_leaf(t) ? jtip : jnode;
         Col cols[16];
         int n = j->df ? join_lookup(j, t->name, t->id, cols, 16) : 0;
+        /* without data= every tip (node) gets one plain black mark, as ggtree */
+        if (!j->df && (tn_leaf(t) ? spec->tree_tippoint : spec->tree_nodepoint)) {
+            cols[0] = C_BLACK; n = 1;
+        }
         if (n > 0) {
             double *px = cp_xmalloc(n * sizeof(double));
             double *py = cp_xmalloc(n * sizeof(double));
@@ -649,6 +653,170 @@ static void tree_manual(const Factor *f, Col *pal, const Col *cols,
     }
 }
 
+/* The npc bounding box (x0, x1, y0, y1) of what was drawn in the panel cell
+ * (R, C): branches, sectors, points, clade boxes, labels. 0 = nothing drawn. */
+static int tree_bbox(const GTable *T, int R, int C, cairo_t *cr,
+                     double cellw, double cellh, double bb[4]) {
+    double bx0 = 1e9, bx1 = -1e9, by0 = 1e9, by1 = -1e9;
+#define BB(x, y) do { double _x = (x), _y = (y); if (isfinite(_x) && isfinite(_y)) { \
+        bx0 = fmin(bx0, _x); bx1 = fmax(bx1, _x); \
+        by0 = fmin(by0, _y); by1 = fmax(by1, _y); } } while (0)
+    for (int i = 0; i < T->ngrobs; i++) {
+        const Grob *g = &T->grobs[i];
+        if (g->r0 != R || g->c0 != C) continue;
+        switch (g->type) {
+        case G_LINE: BB(g->x0, g->y0); BB(g->x1, g->y1); break;
+        case G_POLYLINE: case G_POLYGON:
+            for (int k = 0; k < g->n; k++) BB(g->px[k], g->py[k]);
+            break;
+        case G_POINTS: {
+            double rx = (g->radius > 0 ? g->radius : PT_RADIUS) / cellw;
+            double ry = (g->radius > 0 ? g->radius : PT_RADIUS) / cellh;
+            for (int k = 0; k < g->n; k++) {
+                BB(g->px[k] - rx, g->py[k] - ry); BB(g->px[k] + rx, g->py[k] + ry);
+            }
+            break;
+        }
+        case G_TEXT: {
+            double w = text_w(cr, g->size, g->str), h = font_h(cr, g->size);
+            double a = g->rot * M_PI / 180, ca = cos(a), sa = sin(a);
+            double s0 = -g->hj * w, s1 = (1 - g->hj) * w;   /* along the baseline */
+            for (int c2 = 0; c2 < 4; c2++) {
+                double u = c2 & 1 ? s1 : s0, v = c2 & 2 ? h / 2 : -h / 2;
+                BB(g->tx + (u * ca - v * sa) / cellw, g->ty + (u * sa + v * ca) / cellh);
+            }
+            break;
+        }
+        default: break;
+        }
+    }
+#undef BB
+    bb[0] = bx0; bb[1] = bx1; bb[2] = by0; bb[3] = by1;
+    return bx1 > bx0 && by1 > by0;
+}
+
+/* Move (and scale) everything drawn in the panel cell: x -> (x - fx0) * sx. */
+static void tree_affine(GTable *T, int R, int C, double fx0, double fy0,
+                        double sx, double sy) {
+    for (int i = 0; i < T->ngrobs; i++) {
+        Grob *g = &T->grobs[i];
+        if (g->r0 != R || g->c0 != C) continue;
+#define MX(x) (((x) - fx0) * sx)
+#define MY(y) (((y) - fy0) * sy)
+        g->x0 = MX(g->x0); g->x1 = MX(g->x1); g->y0 = MY(g->y0); g->y1 = MY(g->y1);
+        g->tx = MX(g->tx); g->ty = MY(g->ty);
+        if (g->px) for (int k = 0; k < g->n; k++) {
+            ((double *)g->px)[k] = MX(g->px[k]); ((double *)g->py)[k] = MY(g->py[k]);
+        }
+#undef MX
+#undef MY
+    }
+}
+
+/* The radial profile of what is drawn in the panel cell: for each of NPROF
+ * angle bins round the ring centre (npc 0.5, 0.5), the farthest point drawn
+ * there, in pt. Segments are walked in sub-bin steps, so a sector's arc or a
+ * spine between two vertices leaves no empty bin. Clade boxes, placed into
+ * the free space at a fixed --size, test against it. */
+#define NPROF 720
+static void prof_add(double *prof, double dx, double dy) {
+    double r = hypot(dx, dy), a = atan2(dy, dx);
+    if (a < 0) a += 2 * M_PI;
+    int b = (int)(a / (2 * M_PI) * NPROF) % NPROF;
+    if (r > prof[b]) prof[b] = r;
+}
+static void prof_seg(double *prof, double ax, double ay, double bx, double by) {
+    double ra = hypot(ax, ay), rb = hypot(bx, by);
+    double da = fabs(atan2(ax * by - ay * bx, ax * bx + ay * by));
+    int n = 1 + (int)(da / (2 * M_PI) * NPROF * 2) + (int)(fabs(ra - rb) / 4);
+    if (n > 4000) n = 4000;
+    for (int k = 0; k <= n; k++) {
+        double t = (double)k / n;
+        prof_add(prof, ax + (bx - ax) * t, ay + (by - ay) * t);
+    }
+}
+static void tree_profile(const GTable *T, int R, int C, cairo_t *cr,
+                         double cellw, double cellh, double *prof) {
+    for (int b = 0; b < NPROF; b++) prof[b] = 0;
+#define PX(x) (((x) - 0.5) * cellw)
+#define PY(y) (((y) - 0.5) * cellh)
+    for (int i = 0; i < T->ngrobs; i++) {
+        const Grob *g = &T->grobs[i];
+        if (g->r0 != R || g->c0 != C) continue;
+        switch (g->type) {
+        case G_LINE: prof_seg(prof, PX(g->x0), PY(g->y0), PX(g->x1), PY(g->y1)); break;
+        case G_POLYLINE: case G_POLYGON:
+            for (int k = 0; k + 1 < g->n + (g->type == G_POLYGON); k++) {
+                int q = (k + 1) % g->n;
+                prof_seg(prof, PX(g->px[k]), PY(g->py[k]), PX(g->px[q]), PY(g->py[q]));
+            }
+            break;
+        case G_POINTS: {
+            double rr = g->radius > 0 ? g->radius : PT_RADIUS;
+            for (int k = 0; k < g->n; k++) {
+                double dx = PX(g->px[k]), dy = PY(g->py[k]), r = hypot(dx, dy);
+                double s = r > 0 ? (r + rr) / r : 1;
+                prof_add(prof, dx * s, dy * s);
+            }
+            break;
+        }
+        case G_TEXT: {
+            double w = text_w(cr, g->size, g->str), h = font_h(cr, g->size);
+            double a = g->rot * M_PI / 180, ca = cos(a), sa = sin(a);
+            double s0 = -g->hj * w, s1 = (1 - g->hj) * w, cx[4], cy[4];
+            for (int c2 = 0; c2 < 4; c2++) {
+                double u = (c2 == 1 || c2 == 2) ? s1 : s0, v = c2 >= 2 ? h / 2 : -h / 2;
+                cx[c2] = PX(g->tx) + u * ca - v * sa; cy[c2] = PY(g->ty) + u * sa + v * ca;
+            }
+            for (int c2 = 0; c2 < 4; c2++)
+                prof_seg(prof, cx[c2], cy[c2], cx[(c2 + 1) % 4], cy[(c2 + 1) % 4]);
+            break;
+        }
+        default: break;
+        }
+    }
+#undef PX
+#undef PY
+}
+/* Does the box [x0,x1] x [y0,y1] (pt, ring centre at 0) come within gap of
+ * anything in the profile? Each bin is a ray from the centre to its
+ * farthest point; only the bins the box spans are tested. */
+static int prof_hits(const double *prof, double x0, double x1, double y0, double y1,
+                     double gap) {
+    x0 -= gap; x1 += gap; y0 -= gap; y1 += gap;
+    if (x0 <= 0 && x1 >= 0 && y0 <= 0 && y1 >= 0) return 1;
+    double cx = (x0 + x1) / 2, cy = (y0 + y1) / 2, am = atan2(cy, cx);
+    double lo = 0, hi = 0, xs[4] = {x0, x1, x1, x0}, ys[4] = {y0, y0, y1, y1};
+    for (int k = 0; k < 4; k++) {
+        double d = atan2(ys[k], xs[k]) - am;
+        while (d > M_PI) d -= 2 * M_PI;
+        while (d < -M_PI) d += 2 * M_PI;
+        if (d < lo) lo = d;
+        if (d > hi) hi = d;
+    }
+    int b0 = (int)floor((am + lo) / (2 * M_PI) * NPROF) - 1;
+    int b1 = (int)ceil((am + hi) / (2 * M_PI) * NPROF) + 1;
+    for (int b = b0; b <= b1; b++) {
+        double r = prof[((b % NPROF) + NPROF) % NPROF];
+        if (r <= 0) continue;
+        double a = (b + 0.5) * 2 * M_PI / NPROF, dx = cos(a), dy = sin(a);
+        /* slab test: the segment t in [0, r] along (dx, dy) */
+        double t0 = 0, t1 = r;
+        double lo2[2] = {x0, y0}, hi2[2] = {x1, y1}, d2[2] = {dx, dy};
+        int miss = 0;
+        for (int ax = 0; ax < 2 && !miss; ax++) {
+            if (fabs(d2[ax]) < 1e-12) { if (0 < lo2[ax] || 0 > hi2[ax]) miss = 1; continue; }
+            double ta = lo2[ax] / d2[ax], tb = hi2[ax] / d2[ax];
+            if (ta > tb) { double z = ta; ta = tb; tb = z; }
+            if (ta > t0) t0 = ta;
+            if (tb < t1) t1 = tb;
+            if (t0 > t1) miss = 1;
+        }
+        if (!miss) return 1;
+    }
+    return 0;
+}
+
 int render_tree(const PlotSpec *spec, const char *out,
                 double w_pt, double h_pt, char *err) {
     int auto_size = w_pt <= 0 && h_pt <= 0;   /* no --size: fit the canvas to the drawing */
@@ -684,9 +852,15 @@ int render_tree(const PlotSpec *spec, const char *out,
     memset(&jnode, 0, sizeof jnode);
     memset(&jtip, 0, sizeof jtip);
     memset(&jlab, 0, sizeof jlab);
-    if (spec->tree_nodepoint
+    if ((spec->tree_nodepoint && !spec->tree_np_data && spec->tree_np_col)
+        || (spec->tree_tippoint && !spec->tree_tp_data && spec->tree_tp_col)) {
+        snprintf(err, CP_ERRLEN, "a tree point geom's colour= names a column of its "
+                 "data= table; give data=\"file.tsv\"");
+        return -1;
+    }
+    if (spec->tree_np_data
         && join_load(&jnode, spec->tree_np_data, spec->tree_np_col, spec, err)) return -1;
-    if (spec->tree_tippoint
+    if (spec->tree_tp_data
         && join_load(&jtip, spec->tree_tp_data, spec->tree_tp_col, spec, err)) return -1;
     if (spec->tree_tl_data
         && join_load(&jlab, spec->tree_tl_data, spec->tree_tl_col, spec, err)) return -1;
@@ -743,6 +917,7 @@ int render_tree(const PlotSpec *spec, const char *out,
     const Column *clkey = NULL, *cllab = NULL, *clsub = NULL, *clfill = NULL;
     Factor *clf = NULL; Col *clpal = NULL;
     double boxw = 0, boxh = 0, bpad = 3;
+    double clsz = spec->tree_cl_size > 0 ? spec->tree_cl_size : SZ_AXIS_TEXT;
     if (spec->tree_cl_data) {
         if (!(cldf = df_read_csv(spec->tree_cl_data, err))) return -1;
         clkey = &cldf->cols[0];
@@ -776,11 +951,11 @@ int render_tree(const PlotSpec *spec, const char *out,
         for (int r = 0; r < cldf->nrow; r++) {
             char a[256], b[256];
             cell_label(cllab, r, a, sizeof a);
-            double w = text_w(cr, SZ_AXIS_TEXT, a), h = font_h(cr, SZ_AXIS_TEXT);
+            double w = text_w(cr, clsz, a), h = font_h(cr, clsz);
             if (clsub) {
                 cell_label(clsub, r, b, sizeof b);
-                w = fmax(w, text_w(cr, SZ_AXIS_TEXT * 0.8, b));
-                h += font_h(cr, SZ_AXIS_TEXT * 0.8);
+                w = fmax(w, text_w(cr, clsz * 0.8, b));
+                h += font_h(cr, clsz * 0.8);
             }
             boxw = fmax(boxw, w + 2 * bpad); boxh = fmax(boxh, h + 2 * bpad);
         }
@@ -850,6 +1025,14 @@ int render_tree(const PlotSpec *spec, const char *out,
     cairo_select_font_face(cr, cp_font_family, CAIRO_FONT_SLANT_NORMAL,
                            CAIRO_FONT_WEIGHT_NORMAL);
 
+    /* --size fixes a circular tree's canvas, and the ring then takes what the
+     * tip labels and clade boxes leave (ggtree): the largest radius whose
+     * drawing fits the panel, found by bisection, the drawing rebuilt for
+     * each trial. Without --size the canvas is fitted to the drawing instead. */
+    int fit_circ = spec->tree_layout == 2 && !auto_size;
+    double fit_r = fit_circ ? 0.5 : -1, fit_lo = 0.02, fit_hi = 0.5;
+    int fit_pass = 0;
+fit_again:;
     GTable *T = cp_xcalloc(1, sizeof *T);
     /* A joined aesthetic needs a key, or the colours say nothing. One legend,
      * for whichever join is present -- a tree carrying two different mapped
@@ -861,6 +1044,14 @@ int render_tree(const PlotSpec *spec, const char *out,
                           : leg == &jtip  ? spec->tree_tp_col
                           : leg == &jlab  ? spec->tree_tl_col
                           : leg == &jhl   ? spec->tree_hl_col : NULL;
+    /* labs(colour=) / labs(fill=) title the key, as in plot mode: fill for the
+     * clade shading's key, colour for the point and label ones; the tree has
+     * one key, so either names it when the other is unset */
+    {
+        const char *lt = leg == &jhl ? (spec->lab_fill ? spec->lab_fill : spec->lab_colour)
+                                     : (spec->lab_colour ? spec->lab_colour : spec->lab_fill);
+        if (leg && lt) leg_title = lt;
+    }
     double legw = 0;
     if (leg) {
         double w = leg_title ? text_w(cr, SZ_BASE, leg_title) : 0;
@@ -915,6 +1106,7 @@ int render_tree(const PlotSpec *spec, const char *out,
     if (spec->tree_layout == 2 && mincell > 0)
         rmax = fmax(0.12, 0.5 - (tipw + TXT_GAP * 2
                                  + (boxw > 0 ? fmax(boxw, boxh) + TXT_GAP * 2 : 0)) / mincell);
+    if (fit_r > 0) rmax = fit_r;
     double aspect = cellh > 0 ? cellw / cellh : 1;
     double kx = aspect >= 1 ? 1.0 / aspect : 1.0, ky = aspect >= 1 ? 1.0 : aspect;
     int circ = spec->tree_layout == 2;
@@ -972,6 +1164,20 @@ int render_tree(const PlotSpec *spec, const char *out,
      * an optional smaller second line */
     double *pb = cp_xmalloc(4 * (cldf ? cldf->nrow + 1 : 1) * sizeof(double));
     int npb = 0;                                   /* boxes placed so far: x0 y0 x1 y1 */
+    /* At a fixed --size the boxes go into the free space round the drawing:
+     * the panel is what the drawing will be centred in (shift below), and a
+     * box keeps clear of everything drawn (the radial profile) rather than
+     * being pushed out along its ray until the ring has to shrink to let it
+     * stay on the canvas. */
+    double *prof = NULL, shx = 0, shy = 0, clbb[4] = {0, 0, 0, 0};
+    int cl_unplaced = 0, cl_ok = 0;
+    if (fit_circ && cldf && cellw > 0 && cellh > 0
+        && tree_bbox(T, R, C, cr, cellw, cellh, clbb)) {
+        cl_ok = 1;
+        prof = cp_xmalloc(NPROF * sizeof(double));
+        tree_profile(T, R, C, cr, cellw, cellh, prof);
+        shx = (clbb[0] + clbb[1]) / 2 - 0.5; shy = (clbb[2] + clbb[3]) / 2 - 0.5;
+    }
     for (int r = 0; cldf && r < cldf->nrow; r++) {
         TNode *n = clkey->type == COL_NUM ? find_by_id(root, (int)clkey->num[r])
                  : clkey->str[r] ? find_by_name(root, clkey->str[r]) : NULL;
@@ -984,8 +1190,8 @@ int render_tree(const PlotSpec *spec, const char *out,
         char *lt = cp_xmalloc(256), *st = clsub ? cp_xmalloc(256) : NULL;
         cell_label(cllab, r, lt, 256);
         if (st) cell_label(clsub, r, st, 256);
-        double h1 = font_h(cr, SZ_AXIS_TEXT), h2 = st ? font_h(cr, SZ_AXIS_TEXT * 0.8) : 0;
-        double w = fmax(text_w(cr, SZ_AXIS_TEXT, lt), st ? text_w(cr, SZ_AXIS_TEXT * 0.8, st) : 0)
+        double h1 = font_h(cr, clsz), h2 = st ? font_h(cr, clsz * 0.8) : 0;
+        double w = fmax(text_w(cr, clsz, lt), st ? text_w(cr, clsz * 0.8, st) : 0)
                  + 2 * bpad;
         double h = h1 + h2 + 2 * bpad;
         double ylo = 1e300, yhi = -1e300;
@@ -996,9 +1202,37 @@ int render_tree(const PlotSpec *spec, const char *out,
         double cx_end = clade_xmax(n);
         double lab_gap = (spec->tree_tiplab ? tipw : 0) + TXT_GAP + hl_ext;
         double bw = w / cellw, bh = h / cellh;
+        int placed = 0;
+        if (prof) {
+            /* nearest angle to the clade's own first, then either side of it
+             * in 2-degree steps; along each, the first radius clear of the
+             * drawing, the box held inside the panel and off earlier boxes */
+            double a = THETA(ym), gap = TXT_GAP;
+            double lox = shx + gap / cellw + bw / 2, hix = 1 + shx - gap / cellw - bw / 2;
+            double loy = shy + gap / cellh + bh / 2, hiy = 1 + shy - gap / cellh - bh / 2;
+            double rlim = hypot(cellw, cellh);
+            for (int k = 0; k <= 180 && !placed && lox <= hix && loy <= hiy; k++) {
+                double aa = a + (k & 1 ? 1 : -1) * ((k + 1) / 2) * M_PI / 90;
+                for (double rho = 0; rho < rlim && !placed; rho += 1.5) {
+                    double cx = 0.5 + rho * cos(aa) / cellw, cy = 0.5 + rho * sin(aa) / cellh;
+                    cx = fmin(hix, fmax(lox, cx)); cy = fmin(hiy, fmax(loy, cy));
+                    if (prof_hits(prof, (cx - bw / 2 - 0.5) * cellw, (cx + bw / 2 - 0.5) * cellw,
+                                  (cy - bh / 2 - 0.5) * cellh, (cy + bh / 2 - 0.5) * cellh, gap))
+                        continue;
+                    int clash = 0;
+                    double gx = gap / cellw, gy = gap / cellh;
+                    for (int q = 0; q < npb && !clash; q++)
+                        clash = cx - bw / 2 - gx < pb[4 * q + 2] && pb[4 * q] < cx + bw / 2 + gx
+                             && cy - bh / 2 - gy < pb[4 * q + 3] && pb[4 * q + 1] < cy + bh / 2 + gy;
+                    if (clash) continue;
+                    bx = cx; by = cy; placed = 1;
+                }
+            }
+            if (!placed) cl_unplaced++;
+        }
         /* a box that would sit on an earlier one moves outward (radially;
          * on a rectangular tree, rightward) until it is clear */
-        for (int tries = 0; ; tries++) {
+        for (int tries = 0; !placed; tries++) {
             double push = tries * (h / fmin(cellw, cellh)) * 0.6;
             if (circ) {
                 double a = THETA(ym), ra = RAD(cx_end) + lab_gap / mincell + push;
@@ -1024,77 +1258,62 @@ int render_tree(const PlotSpec *spec, const char *out,
         qx[2] = bx + bw / 2; qy[2] = by + bh / 2; qx[3] = bx - bw / 2; qy[3] = by + bh / 2;
         g->n = 4; g->col = fc; g->alpha = 0.9; g->px = qx; g->py = qy;
         g = gt_add(T, G_TEXT, R, C, R, C);
-        g->str = lt; g->size = SZ_AXIS_TEXT; g->col = C_BLACK;
+        g->str = lt; g->size = clsz; g->col = C_BLACK;
         g->tx = bx; g->ty = by + bh / 2 - (bpad + h1 / 2) / cellh;
         g->hj = 0.5; g->va = V_INKCENTER;
         if (st) {
             g = gt_add(T, G_TEXT, R, C, R, C);
-            g->str = st; g->size = SZ_AXIS_TEXT * 0.8; g->col = C_BLACK;
+            g->str = st; g->size = clsz * 0.8; g->col = C_BLACK;
             g->tx = bx; g->ty = by - bh / 2 + (bpad + h2 / 2) / cellh;
             g->hj = 0.5; g->va = V_INKCENTER;
         }
     }
     free(pb);
+    free(prof);
 #undef HX
 #undef HY
+
+    if (fit_circ && cellw > 0 && cellh > 0) {
+        double bb[4];
+        /* with clade boxes, they sit in the panel already, and what must fit
+         * is the drawing itself plus every box having found a place */
+        int fits = cl_ok ? cl_unplaced == 0
+                           && clbb[1] - clbb[0] <= 1 - 2 * TXT_GAP / cellw
+                           && clbb[3] - clbb[2] <= 1 - 2 * TXT_GAP / cellh
+                : tree_bbox(T, R, C, cr, cellw, cellh, bb)
+                && bb[1] - bb[0] <= 1 - 2 * TXT_GAP / cellw
+                && bb[3] - bb[2] <= 1 - 2 * TXT_GAP / cellh;
+        if (fit_pass == 0) {
+            fit_pass = 1;
+            if (!fits) { fit_r = (fit_lo + fit_hi) / 2; goto fit_again; }
+        } else if (fit_pass < 12) {
+            if (fits) fit_lo = fit_r; else fit_hi = fit_r;
+            fit_pass++;
+            fit_r = fit_pass < 12 ? (fit_lo + fit_hi) / 2 : fit_lo;
+            goto fit_again;
+        }
+        if (!fits && fit_r <= 0.02 + 1e-9)
+            fprintf(stderr, "cinderplot: warning: the tree's labels and clade boxes do "
+                    "not fit a %.0f x %.0fpt canvas even round a tiny ring; give a larger "
+                    "--size or a smaller --font-size\n", w_pt, h_pt);
+        /* centre what was drawn in the panel: with clade boxes, the drawing
+         * itself, which is what the boxes were fitted round */
+        if (cl_ok)
+            tree_affine(T, R, C, shx, shy, 1, 1);
+        else if (tree_bbox(T, R, C, cr, cellw, cellh, bb))
+            tree_affine(T, R, C, (bb[0] + bb[1]) / 2 - 0.5, (bb[2] + bb[3]) / 2 - 0.5, 1, 1);
+    }
 
     /* A circular tree's ring rarely fills its square: short clades, sectors
      * that end at their own tips. With no --size, crop the panel to the
      * bounding box of what was drawn there (branches, sectors, points, clade
      * boxes, labels) and shrink the canvas to match, as other modes fit. */
     if (circ && auto_size && cellw > 0 && cellh > 0) {
-        double bx0 = 1e9, bx1 = -1e9, by0 = 1e9, by1 = -1e9;
-#define BB(x, y) do { double _x = (x), _y = (y); if (isfinite(_x) && isfinite(_y)) { \
-        bx0 = fmin(bx0, _x); bx1 = fmax(bx1, _x); \
-        by0 = fmin(by0, _y); by1 = fmax(by1, _y); } } while (0)
-        for (int i = 0; i < T->ngrobs; i++) {
-            const Grob *g = &T->grobs[i];
-            if (g->r0 != R || g->c0 != C) continue;
-            switch (g->type) {
-            case G_LINE: BB(g->x0, g->y0); BB(g->x1, g->y1); break;
-            case G_POLYLINE: case G_POLYGON:
-                for (int k = 0; k < g->n; k++) BB(g->px[k], g->py[k]);
-                break;
-            case G_POINTS: {
-                double rx = (g->radius > 0 ? g->radius : PT_RADIUS) / cellw;
-                double ry = (g->radius > 0 ? g->radius : PT_RADIUS) / cellh;
-                for (int k = 0; k < g->n; k++) {
-                    BB(g->px[k] - rx, g->py[k] - ry); BB(g->px[k] + rx, g->py[k] + ry);
-                }
-                break;
-            }
-            case G_TEXT: {
-                double w = text_w(cr, g->size, g->str), h = font_h(cr, g->size);
-                double a = g->rot * M_PI / 180, ca = cos(a), sa = sin(a);
-                double s0 = -g->hj * w, s1 = (1 - g->hj) * w;   /* along the baseline */
-                for (int c2 = 0; c2 < 4; c2++) {
-                    double u = c2 & 1 ? s1 : s0, v = c2 & 2 ? h / 2 : -h / 2;
-                    BB(g->tx + (u * ca - v * sa) / cellw, g->ty + (u * sa + v * ca) / cellh);
-                }
-                break;
-            }
-            default: break;
-            }
-        }
-#undef BB
-        double pad = TXT_GAP;
-        if (bx1 > bx0 && by1 > by0) {
-            double nw = (bx1 - bx0) * cellw + 2 * pad, nh = (by1 - by0) * cellh + 2 * pad;
-            double fx0 = bx0 - pad / cellw, fy0 = by0 - pad / cellh;
-            double sx = cellw / nw, sy = cellh / nh;
-            for (int i = 0; i < T->ngrobs; i++) {
-                Grob *g = &T->grobs[i];
-                if (g->r0 != R || g->c0 != C) continue;
-#define MX(x) (((x) - fx0) * sx)
-#define MY(y) (((y) - fy0) * sy)
-                g->x0 = MX(g->x0); g->x1 = MX(g->x1); g->y0 = MY(g->y0); g->y1 = MY(g->y1);
-                g->tx = MX(g->tx); g->ty = MY(g->ty);
-                if (g->px) for (int k = 0; k < g->n; k++) {
-                    ((double *)g->px)[k] = MX(g->px[k]); ((double *)g->py)[k] = MY(g->py[k]);
-                }
-#undef MX
-#undef MY
-            }
+        double bb[4], pad = TXT_GAP;
+        if (tree_bbox(T, R, C, cr, cellw, cellh, bb)) {
+            double nw = (bb[1] - bb[0]) * cellw + 2 * pad, nh = (bb[3] - bb[2]) * cellh + 2 * pad;
+            tree_affine(T, R, C, bb[0] - pad / cellw, bb[2] - pad / cellh,
+                        cellw / nw, cellh / nh);
             w_pt += nw - cellw; h_pt += nh - cellh;
             cellw = nw; cellh = nh;
         }

@@ -1010,6 +1010,8 @@ static int hm_opt_ok(HMType t, const char *key) {
     if (!strcmp(key, "column") || !strcmp(key, "values") || !strcmp(key, "palette")
         || !strcmp(key, "limits") || !strcmp(key, "label.angle")
         || !strcmp(key, "label_angle") || !strcmp(key, "label.colour")
+        || !strcmp(key, "label.size") || !strcmp(key, "label_size")
+        || !strcmp(key, "label.min.size") || !strcmp(key, "label_min_size")
         || !strcmp(key, "label.color") || !strcmp(key, "label_colour")
         || !strcmp(key, "title.side") || !strcmp(key, "title_side")
         || !strcmp(key, "title.angle") || !strcmp(key, "title_angle")
@@ -1019,7 +1021,8 @@ static int hm_opt_ok(HMType t, const char *key) {
     if (!strcmp(key, "cluster") || !strcmp(key, "rownames") || !strcmp(key, "colnames")
         || !strcmp(key, "aspect") || !strcmp(key, "discrete")
         || !strcmp(key, "colsplit") || !strcmp(key, "rowsplit")
-        || !strcmp(key, "gap")) return t == HM_HEATMAP;
+        || !strcmp(key, "gap") || !strcmp(key, "label.format")
+        || !strcmp(key, "label_format")) return t == HM_HEATMAP;
     if (!strcmp(key, "labels") || !strcmp(key, "box") || !strcmp(key, "grid"))
         return t == HM_HEATMAP || t == HM_ANNOTATION;
     if (!strcmp(key, "missing") || !strcmp(key, "ncol") || !strcmp(key, "nrow"))
@@ -1032,7 +1035,7 @@ static const char *hm_opt_menu(HMType t) {
                             "labels=, discrete=, aspect=, box=, grid=, colsplit=, "
                             "rowsplit=, gap=, placements";
     case HM_ANNOTATION: return "name=, data=, title=, title.side=, title.angle=, column=, values=, "
-                               "palette=, limits=, labels=, label.angle=, label.colour=, box=, grid=, "
+                               "palette=, limits=, labels=, label.angle=, label.colour=, label.size=, label.min.size=, box=, grid=, "
                                "placements; under a grammar plot axis=, side=, show.legend=";
     case HM_LEGEND: return "name=, title=, missing=, ncol=, nrow=, placements (e.g. right_of(\"m\"))";
     default: return "name=, placements (e.g. left_of(\"m\"))";
@@ -1139,6 +1142,19 @@ static int parse_hm_args(P *p, HMObj *o, int want_data) {
                     return fail(p, "label.angle= takes 0 or 90", "");
                 p->s = end;
                 o->label_angle = v;
+            } else if (!strcmp(key, "label.size") || !strcmp(key, "label_size")
+                       || !strcmp(key, "label.min.size") || !strcmp(key, "label_min_size")) {
+                /* run label text in pt: label.size= fixes it (the labels
+                 * spread on their leaders rather than shrink to fit the
+                 * runs); label.min.size= floors the shrink, then spreads */
+                int mn = strstr(key, "min") != NULL;
+                char *end;
+                double v = strtod(p->s, &end);
+                if (end == p->s || !(v > 0) || v > 72)
+                    return fail(p, mn ? "label.min.size= takes a size in pt (0 < size <= 72)"
+                                      : "label.size= takes a size in pt (0 < size <= 72)", "");
+                p->s = end;
+                if (mn) o->label_min_size = v; else o->label_size = v;
             } else if (!strcmp(key, "label.colour") || !strcmp(key, "label.color")
                        || !strcmp(key, "label_colour")) {
                 char *v = string_lit(p);
@@ -1191,6 +1207,7 @@ static int parse_hm_args(P *p, HMObj *o, int want_data) {
                 else if (v && !strcmp(v, "top")) o->title_side = SIDE_NONE;
                 else if (v && !strcmp(v, "bottom")) o->title_side = SIDE_BOTTOM;
                 else return fail(p, "title.side= takes left, right, top or bottom", "");
+                o->title_side_set = 1;
             } else if (!strcmp(key, "title.angle") || !strcmp(key, "title_angle")) {
                 /* ComplexHeatmap's annotation_name_rot: 90 stands a thin
                  * vertical band's title on end so a run of them stays apart */
@@ -1281,6 +1298,27 @@ static int parse_hm_args(P *p, HMObj *o, int want_data) {
                 else if (!strcmp(v, "none") || !strcmp(v, "off") || !strcmp(v, "false")
                          || !strcmp(v, "FALSE") || !strcmp(v, "F") || !strcmp(v, "0")) o->label_data = 0;
                 else return fail(p, "labels=%s invalid; use data/on or none/off", v);
+            } else if (!strcmp(key, "label.format") || !strcmp(key, "label_format")) {
+                /* ComplexHeatmap's sprintf() in cell_fun: "%.2f" keeps 0.10 from
+                 * printing as 0.1 beside 0.25. Exactly one conversion of a
+                 * double (f, e, g), flags/width/precision only, so the string
+                 * is safe to hand to snprintf; %% is a literal percent. */
+                char *v = string_lit(p);
+                if (!v) return fail(p, "label.format= expects a quoted format, e.g. \"%%.2f\"", "");
+                int nconv = 0, bad = 0;
+                for (const char *q = v; *q && !bad; q++) {
+                    if (*q != '%') continue;
+                    if (q[1] == '%') { q++; continue; }
+                    q++;
+                    while (*q && strchr("-+ #0", *q)) q++;
+                    while (*q >= '0' && *q <= '9') q++;
+                    if (*q == '.') { q++; while (*q >= '0' && *q <= '9') q++; }
+                    if (!*q || !strchr("fFeEgG", *q)) bad = 1; else nconv++;
+                }
+                if (bad || nconv != 1 || strlen(v) > 32)
+                    return fail(p, "label.format=\"%s\" needs exactly one number "
+                                "conversion such as %%.2f, %%.1e or %%.3g", v);
+                o->label_fmt = v;
             } else if (!strcmp(key, "discrete")) {
                 /* The fill kind. Text cells already say "categorical" on their
                  * own, so this exists for the matrix of numeric CODES -- a 0/1/2
@@ -1376,8 +1414,15 @@ static int parse_hm_args(P *p, HMObj *o, int want_data) {
         break;
     }
 done:
-    if ((o->label_angle || o->has_label_col) && !o->label_data)
-        return fail(p, "label.angle=/label.colour= style the run labels; add labels=data", "");
+    if ((o->label_angle || o->has_label_col || o->label_size > 0 || o->label_min_size > 0)
+        && !o->label_data)
+        return fail(p, "label.angle=/label.colour=/label.size=/label.min.size= style the run "
+                    "labels; add labels=data", "");
+    if (o->label_fmt && !o->label_data)
+        return fail(p, "label.format= formats the cell labels; add labels=on", "");
+    if (o->label_size > 0 && o->label_min_size > 0)
+        return fail(p, "label.size= fixes the run label size and label.min.size= floors "
+                    "its shrink; give one", "");
     if (o->gap > 0 && !o->colsplit && !o->rowsplit)
         return fail(p, "gap= sizes the colsplit=/rowsplit= separators; give one", "");
     if (o->title_side && !o->title)
@@ -2074,6 +2119,50 @@ static int parse_term(P *p, PlotSpec *spec) {
                         free(k[0]); free(k[1]);
                         free(l->eb_lo); free(l->eb_hi);
                         l->eb_lo = v[0]; l->eb_hi = v[1]; l->eb_horiz = horiz;
+                        skip_ws(p);
+                        if (*p->s == ',') { p->s++; skip_ws(p); }
+                        continue;
+                    }
+                    if (gt == GEOM_RECT) {
+                        /* geom_rect(aes(xmin=, xmax=, ymin=, ymax=)): ggplot2's
+                         * corner mapping, read from the layer's data= file.
+                         * A value is a column or -Inf/Inf (the panel edge), so
+                         * alternating row bands behind a discrete axis are
+                         * aes(xmin=lo, xmax=hi, ymin=-Inf, ymax=Inf). */
+                        p->s++;
+                        static const char *rk[4] = { "xmin", "xmax", "ymin", "ymax" };
+                        for (;;) {
+                            skip_ws(p);
+                            if (*p->s == ')') { p->s++; break; }
+                            char *kk = ident(p);
+                            skip_ws(p);
+                            int ki = -1;
+                            for (int q = 0; kk && q < 4; q++) if (!strcmp(kk, rk[q])) ki = q;
+                            if (ki < 0 || *p->s != '=') {
+                                char msg[CP_ERRLEN];
+                                snprintf(msg, sizeof msg, "geom_rect(aes(%s)) is not "
+                                         "implemented; a layer aes() here takes xmin=, "
+                                         "xmax=, ymin=, ymax= (a column, or -Inf/Inf)",
+                                         kk ? kk : "");
+                                free(kk);
+                                return fail(p, "%s", msg);
+                            }
+                            free(kk);
+                            p->s++; skip_ws(p);
+                            char *vv;
+                            if (!strncmp(p->s, "-Inf", 4)) { vv = cp_xstrdup("-Inf"); p->s += 4; }
+                            else if (!strncmp(p->s, "Inf", 3)) { vv = cp_xstrdup("Inf"); p->s += 3; }
+                            else if (!(vv = colname(p)))
+                                return *p->err ? -1 : fail(p, "geom_rect(aes(%s=)) expects "
+                                                           "a column name or -Inf/Inf", rk[ki]);
+                            free(l->rect_aes[ki]); l->rect_aes[ki] = vv;
+                            skip_ws(p);
+                            if (*p->s == ',') p->s++;
+                        }
+                        if (!l->rect_aes[0] != !l->rect_aes[1]
+                            || !l->rect_aes[2] != !l->rect_aes[3])
+                            return fail(p, "geom_rect(aes()) needs both ends of a side: "
+                                        "xmin= with xmax=, ymin= with ymax=%s", "");
                         skip_ws(p);
                         if (*p->s == ',') { p->s++; skip_ws(p); }
                         continue;
@@ -3023,15 +3112,30 @@ static int parse_term(P *p, PlotSpec *spec) {
                 char *end; double v = strtod(p->s, &end);
                 if (end == p->s || !(v > 0)) return fail(p, "linewidth= expects a number > 0%s", "");
                 p->s = end; h->lw = v;
+            } else if (!strcmp(key, "inset")) {
+                char *end; double v = strtod(p->s, &end);
+                if (end == p->s || !(v >= 0)) return fail(p, "inset= expects a number of pt >= 0%s", "");
+                p->s = end; h->inset = v;
+            } else if (!strcmp(key, "halo")) {
+                if (parse_bool(p, &h->halo)) return fail(p, "halo= expects TRUE or FALSE%s", "");
+            } else if (!strcmp(key, "key")) {
+                char *v = string_lit(p);
+                if (!v) return fail(p, "key= expects a quoted key label", "");
+                h->key = v;
             } else return fail(p, "option `%s` not implemented on highlight(); "
                                "supported: colour=, name=, row=, region=, "
-                               "linetype=, label=, rows=, cols=, linewidth=", key);
+                               "linetype=, label=, rows=, cols=, linewidth=, "
+                               "inset=, halo=, key=", key);
             skip_ws(p);
         }
         if (expect(p, ')')) return -1;
-        if (h->file && (h->row || h->region || h->label))
-            return fail(p, "highlight(\"file\") takes only name=; the rows, spans, "
-                        "colours and labels come from the file", "");
+        if (h->file && (h->row || h->region || h->label || h->key))
+            return fail(p, "highlight(\"file\") takes name=, colour=, linewidth=, "
+                        "inset= and halo=; the rows, spans, labels and keys come "
+                        "from the file", "");
+        if ((h->col || h->nrows) && (h->inset > 0 || h->halo || h->key))
+            return fail(p, "inset=, halo= and key= belong to the matrix() track "
+                        "form of highlight()%s", "");
         if ((h->nrows > 0) != (h->ncols > 0))
             return fail(p, "highlight(rows=, cols=) boxes a block: give both, the rows "
                         "and the columns it spans%s", "");
@@ -3612,6 +3716,13 @@ static int parse_term(P *p, PlotSpec *spec) {
                 char *end; double v = strtod(p->s, &end);
                 if (end == p->s || !(v >= 0)) return fail(p, "extend= expects mm >= 0%s", "");
                 p->s = end; spec->tree_hl_extend = v; spec->has_hl_extend = 1;
+            } else if (!hl && !strcmp(key, "size")) {
+                /* the box title's size in pt, independent of --font-size; the
+                 * second line stays 0.8 of it */
+                char *end; double v = strtod(p->s, &end);
+                if (end == p->s || !(v > 0 && v <= 72))
+                    return fail(p, "geom_cladelab(): size= expects pt in (0, 72]%s", "");
+                p->s = end; spec->tree_cl_size = v;
             } else if (!hl && (!strcmp(key, "label") || !strcmp(key, "sublabel"))) {
                 char *v = ident(p);
                 if (!v) return fail(p, "%s= expects a column name", key);
@@ -3619,7 +3730,7 @@ static int parse_term(P *p, PlotSpec *spec) {
             } else {
                 char msg[CP_ERRLEN];
                 snprintf(msg, sizeof msg, "%s() option `%s` not implemented; supported: %s",
-                         name, key, hl ? "data=, fill=, alpha=, extend=" : "data=, label=, sublabel=, fill=");
+                         name, key, hl ? "data=, fill=, alpha=, extend=" : "data=, label=, sublabel=, fill=, size=");
                 free(key);
                 return fail(p, "%s", msg);
             }
@@ -4315,6 +4426,28 @@ static int parse_term(P *p, PlotSpec *spec) {
         char *v = raw_token(p);
         if (!v || !*v) { free(v); return fail(p, "regions() expects a BED path", ""); }
         spec->regions_path = v;
+        /* ncol=/nrow= wrap the windows into rows, as facet_wrap() does: each
+         * row repeats the whole track stack with its own row names */
+        skip_ws(p);
+        while (*p->s == ',') {
+            p->s++; skip_ws(p);
+            char *key = ident(p);
+            if (!key || expect(p, '='))
+                return fail(p, "bad regions() argument; regions(\"w.bed\"[, ncol=][, nrow=])", "");
+            skip_ws(p);
+            char *end; double n = strtod(p->s, &end);
+            if (!strcmp(key, "ncol") || !strcmp(key, "nrow")) {
+                if (end == p->s || n < 1 || n != (int)n)
+                    return fail(p, "regions(%s=) expects a whole number >= 1", key);
+                p->s = end;
+                if (key[0] == 'n' && key[1] == 'c') spec->regions_ncol = (int)n;
+                else spec->regions_nrow = (int)n;
+            } else return fail(p, "option `%s` not implemented on regions(); "
+                               "supported: ncol=, nrow=", key);
+            skip_ws(p);
+        }
+        if (spec->regions_ncol && spec->regions_nrow)
+            return fail(p, "regions(): give ncol= or nrow=, not both", "");
         return expect(p, ')');
     }
     if (!strcmp(name, "guides")) {

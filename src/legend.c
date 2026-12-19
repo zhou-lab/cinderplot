@@ -73,6 +73,28 @@ double cp_colourbar_across_pt_fs(cairo_t *cr, const FillScale *fs, double lo, do
     return CBAR_THICK(1) + TICK_LEN + TXT_GAP + wmax;
 }
 
+/* A flat colourbar's break labels are centred on their ticks, so the end
+ * ones can reach past the bar: how far (pt) past its left and right ends.
+ * A side legend laid flat starts its bar *ovl in, so nothing pokes into the
+ * gutter, and reserves *ovr after it. */
+void cp_colourbar_flat_overhang(cairo_t *cr, const FillScale *fs, double lo, double hi,
+                                double *ovl, double *ovr) {
+    double br[CP_LEG_MAXBR]; char *ul[CP_LEG_MAXBR];
+    int nu = cp_fill_user_breaks(fs, lo, hi, br, ul);
+    int nf = nu >= 0 ? nu : cp_legend_breaks(lo, hi, br);
+    int dec = axis_decimals(br, nf);
+    double L = CBAR_LEN(0);
+    *ovl = *ovr = 0;
+    for (int k = 0; k < nf; k++) {
+        char b[32]; const char *s = nu >= 0 && ul[k] ? ul[k] : b;
+        if (s == b) fmt_break(br[k], dec, b, sizeof b);
+        double half = text_w(cr, SZ_LEGEND_TEXT, s) / 2;
+        double x = (hi > lo ? (br[k] - lo) / (hi - lo) : 0.5) * L;
+        if (half - x > *ovl) *ovl = half - x;
+        if (x + half - L > *ovr) *ovr = x + half - L;
+    }
+}
+
 double cp_colourbar_across_pt(cairo_t *cr, double lo, double hi) {
     return cp_colourbar_across_pt_fs(cr, NULL, lo, hi);
 }
